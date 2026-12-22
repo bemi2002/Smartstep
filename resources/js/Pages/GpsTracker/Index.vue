@@ -1,7 +1,7 @@
-
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
-import { Link } from '@inertiajs/vue3';
+import { Head, Link } from '@inertiajs/vue3';
+import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout.vue';
 import axios from 'axios';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -9,376 +9,272 @@ import 'leaflet/dist/leaflet.css';
 const props = defineProps({
     patients: { type: Array, default: () => [] },
     devices: { type: Array, default: () => [] },
-    routePoints: { type: Array, default: () => [] },
     activeSessions: { type: Array, default: () => [] },
     tracking: { type: Boolean, default: false },
-    deviceName: { type: String, default: 'BioStep Smart Shoe' },
-    battery: { type: Number, default: 92 },
-    accuracy: { type: Number, default: 4.5 },
 });
 
 const mapContainer = ref(null);
 const selectedPatient = ref('');
 const selectedDevice = ref('');
-const currentIndex = ref(0);
 
-const isTracking = ref(false);
-const isPaused = ref(false);
 const isSaving = ref(false);
-
 const activeSessionId = ref(null);
 const errorMessage = ref('');
 const successMessage = ref('');
 
-const currentPoint = ref(props.routePoints[0] ?? {
-    lat: 9.0192,
-    lng: 38.7525,
-    speed: 0,
-    time: '--',
+const getInitialTheme = () => {
+    if (typeof window === 'undefined') return 'dark';
+    return localStorage.getItem('smartstep_theme') === 'light' ? 'light' : 'dark';
+};
+const theme = ref(getInitialTheme());
+const syncTheme = () => { theme.value = getInitialTheme(); };
+
+onMounted(() => {
+    syncTheme();
+    window.addEventListener('smartstep-theme-changed', syncTheme);
 });
+onUnmounted(() => {
+    window.removeEventListener('smartstep-theme-changed', syncTheme);
+});
+const isDark = computed(() => theme.value === 'dark');
 
-const distanceMeters = ref(0);
-const gpsAccuracy = ref(props.accuracy);
-const batteryLevel = ref(props.battery);
+// Real points
+const points = ref([]);
+const lastGpsAt = ref(null);
+const startedAt = ref(null);
+const elapsedSeconds = ref(0);
+let elapsedTimer = null;
+let pollTimer = null;
+const POLL_MS = 2000;
 
-let map = null;
-let marker = null;
-let routeLine = null;
-let timer = null;
-let travelledPoints = [];
-let movementPromise = null;
+const currentPoint = computed(() => points.value[points.value.length - 1] ?? null);
 
 const selectedPatientData = computed(() =>
-    props.patients.find(patient =>
-        String(patient.id) === String(selectedPatient.value)
-    )
+    props.patients.find(p => String(p.id) === String(selectedPatient.value))
 );
 
 const availableDevices = computed(() =>
-    props.devices.filter(device =>
-        !device.patient_id ||
-        String(device.patient_id) === String(selectedPatient.value)
+    props.devices.filter(d =>
+        !d.patient_id || String(d.patient_id) === String(selectedPatient.value)
     )
 );
 
-const speedKmh = computed(() =>
-    (Number(currentPoint.value.speed || 0) * 3.6).toFixed(1)
-);
+const speedKmh = computed(() => {
+    const s = currentPoint.value?.speed ?? 0;
+    return (Number(s) * 3.6).toFixed(1);
+});
 
-const distanceKm = computed(() =>
-    (distanceMeters.value / 1000).toFixed(3)
-);
+const distanceMeters = computed(() => {
+    let total = 0;
+    for (let i = 1; i < points.value.length; i++) {
+        total += calculateDistance(points.value[i - 1], points.value[i]);
+    }
+    return total;
+});
+
+const distanceKm = computed(() => (distanceMeters.value / 1000).toFixed(3));
+
+const gpsAccuracy = computed(() => currentPoint.value?.hdop ?? '-');
 
 const coordinates = computed(() =>
-    `${Number(currentPoint.value.lat).toFixed(6)}, ${Number(currentPoint.value.lng).toFixed(6)}`
+    currentPoint.value
+        ? `${Number(currentPoint.value.lat).toFixed(6)}, ${Number(currentPoint.value.lng).toFixed(6)}`
+        : '—'
 );
 
+const formattedElapsed = computed(() => {
+    const total = elapsedSeconds.value;
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+});
+
 const trackingStatus = computed(() => {
-    if (isSaving.value) return 'Saving journey...';
-    if (isTracking.value) return 'Tracking active';
-    if (isPaused.value) return 'Tracking paused';
-    if (activeSessionId.value) return 'Journey in progress';
+    if (isSaving.value) return 'Starting journey...';
+    if (activeSessionId.value) return 'Tracking active';
     return 'Not tracking';
 });
 
-function calculateDistance(pointA, pointB) {
+const formattedLastGpsAt = computed(() => {
+    if (!lastGpsAt.value) return 'Waiting for first GPS update...';
+    const d = new Date(lastGpsAt.value);
+    return Number.isNaN(d.getTime()) ? String(lastGpsAt.value) : d.toLocaleString();
+});
+
+function calculateDistance(a, b) {
     const earthRadius = 6371000;
-    const toRadians = degrees => degrees * Math.PI / 180;
+    const toRadians = (deg) => deg * Math.PI / 180;
+    const lat1 = toRadians(Number(a.lat));
+    const lat2 = toRadians(Number(b.lat));
+    const dLat = toRadians(Number(b.lat) - Number(a.lat));
+    const dLng = toRadians(Number(b.lng) - Number(a.lng));
+    const x = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+    return earthRadius * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+}
 
-    const lat1 = toRadians(Number(pointA.lat));
-    const lat2 = toRadians(Number(pointB.lat));
-    const deltaLat = toRadians(Number(pointB.lat) - Number(pointA.lat));
-    const deltaLng = toRadians(Number(pointB.lng) - Number(pointA.lng));
+// ===== Map =====
+let map = null;
+let marker = null;
+let routeLine = null;
 
-    const a =
-        Math.sin(deltaLat / 2) ** 2 +
-        Math.cos(lat1) * Math.cos(lat2) *
-        Math.sin(deltaLng / 2) ** 2;
+function initMap() {
+    const defaultCenter = [9.0192, 38.7525];
+    map = L.map(mapContainer.value).setView(defaultCenter, 15);
 
-    return earthRadius * 2 *
-        Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap contributors',
+        maxZoom: 19,
+    }).addTo(map);
+
+    marker = L.circleMarker(defaultCenter, {
+        radius: 9,
+        color: '#ffffff',
+        weight: 3,
+        fillColor: isDark.value ? '#38BDF8' : '#16a34a',
+        fillOpacity: 1,
+    }).addTo(map);
+    marker.bindPopup('Smart Step shoe');
+
+    routeLine = L.polyline([], {
+        color: isDark.value ? '#1B9AF7' : '#16a34a',
+        weight: 5,
+        opacity: 0.85,
+    }).addTo(map);
+
+    setTimeout(() => map?.invalidateSize(), 200);
 }
 
 function updateMap() {
     if (!map || !marker || !routeLine) return;
+    if (!points.value.length) return;
 
-    const point = currentPoint.value;
-    const position = [Number(point.lat), Number(point.lng)];
+    const coords = points.value.map(p => [Number(p.lat), Number(p.lng)]);
+    const last = coords[coords.length - 1];
 
-    marker.setLatLng(position);
+    marker.setLatLng(last);
+    routeLine.setLatLngs(coords);
+    map.panTo(last);
+}
 
-    routeLine.setLatLngs(
-        travelledPoints.map(point => [
-            Number(point.lat),
-            Number(point.lng),
-        ])
-    );
+function startElapsedTimer(initialStartedAt = null) {
+    stopElapsedTimer();
+    if (initialStartedAt) startedAt.value = new Date(initialStartedAt);
+    else if (!startedAt.value) startedAt.value = new Date();
 
-    map.panTo(position);
+    const tick = () => {
+        if (!startedAt.value) return;
+        elapsedSeconds.value = Math.max(0, Math.floor((Date.now() - startedAt.value.getTime()) / 1000));
+    };
+    tick();
+    elapsedTimer = setInterval(tick, 1000);
+}
+
+function stopElapsedTimer() {
+    if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
+}
+
+function pauseTimerOnly() {
+    stopElapsedTimer();
+}
+
+// ===== Polling =====
+async function pollLatest() {
+    try {
+        const { data } = await axios.get(route('gps-tracker.latest'), {
+            params: activeSessionId.value ? { session_id: activeSessionId.value } : {},
+        });
+
+        if (!data.active) {
+            // Session ended
+            if (activeSessionId.value) {
+                activeSessionId.value = null;
+                pauseTimerOnly();
+                successMessage.value = 'GPS journey completed.';
+            }
+            return;
+        }
+
+        activeSessionId.value = data.session.id;
+        points.value = data.points || [];
+        lastGpsAt.value = data.last_gps_at;
+        startedAt.value = data.session.started_at;
+        if (!elapsedTimer) startElapsedTimer(data.session.started_at);
+
+        updateMap();
+    } catch (error) {
+        // ignore transient poll errors
+    }
 }
 
 function restoreActiveSession(session) {
     if (!session) return;
-
-    pauseTimerOnly();
-
     activeSessionId.value = session.id;
     selectedPatient.value = String(session.patient_id);
-
-    const savedPoints = (session.gps_points || []).map(point => ({
-        lat: Number(point.lat),
-        lng: Number(point.lng),
-        speed: Number(point.speed || 0),
-        time: point.time || '--',
-    }));
-
-    if (savedPoints.length > 0) {
-        travelledPoints = savedPoints;
-
-        currentPoint.value = savedPoints[savedPoints.length - 1];
-
-        distanceMeters.value = 0;
-
-        for (let i = 1; i < savedPoints.length; i++) {
-            distanceMeters.value += calculateDistance(
-                savedPoints[i - 1],
-                savedPoints[i]
-            );
-        }
-
-        const nearestIndex = props.routePoints.findIndex(point =>
-            Number(point.lat) === currentPoint.value.lat &&
-            Number(point.lng) === currentPoint.value.lng
-        );
-
-        currentIndex.value = nearestIndex >= 0 ? nearestIndex : 0;
-
-    } else {
-        const firstPoint = props.routePoints[0] ?? {
-            lat: 9.0192,
-            lng: 38.7525,
-            speed: 0,
-            time: '--',
-        };
-
-        currentPoint.value = firstPoint;
-        travelledPoints = [firstPoint];
-        currentIndex.value = 0;
-        distanceMeters.value = 0;
-    }
-
-    isTracking.value = false;
-    isPaused.value = true;
-
-    errorMessage.value = '';
-    successMessage.value = 'An unfinished GPS journey was restored. Press Resume to continue.';
-
+    points.value = session.gps_points || [];
+    lastGpsAt.value = session.last_gps_at;
+    startedAt.value = session.started_at;
+    startElapsedTimer(session.started_at);
     updateMap();
-}
-
-function findActiveSession(patientId) {
-    return props.activeSessions.find(session =>
-        String(session.patient_id) === String(patientId)
-    );
-}
-
-function pauseTimerOnly() {
-    if (timer) {
-        clearInterval(timer);
-        timer = null;
-    }
-
-    isTracking.value = false;
 }
 
 watch(selectedPatient, (newPatient) => {
-    if (!newPatient) {
-        if (!activeSessionId.value) {
-            isPaused.value = false;
-        }
-        return;
-    }
+    if (!newPatient || activeSessionId.value) return;
 
-    if (activeSessionId.value) return;
-
-    const session = findActiveSession(newPatient);
+    const session = props.activeSessions.find(s =>
+        String(s.patient_id) === String(newPatient)
+    );
 
     if (session) {
         restoreActiveSession(session);
-    } else {
-        isPaused.value = false;
-        isTracking.value = false;
-        successMessage.value = '';
+        successMessage.value = 'An unfinished GPS journey was restored.';
     }
 });
 
-function updateCurrentMapSize() {
-    if (map) {
-        map.invalidateSize();
-    }
-}
-
-async function saveLocation() {
-    if (!activeSessionId.value) return false;
-
-    try {
-        await axios.post(
-            route('gps-tracker.location', activeSessionId.value),
-            {
-                lat: currentPoint.value.lat,
-                lng: currentPoint.value.lng,
-                speed: currentPoint.value.speed || 0,
-                accuracy: gpsAccuracy.value,
-            }
-        );
-
-        return true;
-
-    } catch (error) {
-        pauseTracking();
-
-        errorMessage.value =
-            error.response?.data?.message ||
-            'Could not save GPS location. Tracking has been paused.';
-
-        return false;
-    }
-}
-
-async function moveToNextPoint() {
-    if (props.routePoints.length < 2 || !activeSessionId.value) return;
-
-    const nextIndex =
-        (currentIndex.value + 1) % props.routePoints.length;
-
-    const previous = currentPoint.value;
-    const next = props.routePoints[nextIndex];
-
-    if (nextIndex === 0) {
-        distanceMeters.value += calculateDistance(
-            previous,
-            next
-        );
-        travelledPoints.push(next);
-    } else {
-        distanceMeters.value += calculateDistance(
-            previous,
-            next
-        );
-        travelledPoints.push(next);
-    }
-
-    currentIndex.value = nextIndex;
-    currentPoint.value = next;
-
-    updateMap();
-
-    await saveLocation();
-}
-
-function startSimulation() {
-    if (timer || !activeSessionId.value) return;
-
-    if (props.routePoints.length < 2) {
-        errorMessage.value = 'Not enough demonstration GPS coordinates.';
-        return;
-    }
-
-    isTracking.value = true;
-    isPaused.value = false;
-    errorMessage.value = '';
-    successMessage.value = 'GPS tracking is running.';
-
-    timer = setInterval(() => {
-        if (movementPromise || !isTracking.value) return;
-
-        movementPromise = moveToNextPoint().finally(() => {
-            movementPromise = null;
-        });
-    }, 3000);
-}
-
-function pauseTracking() {
-    pauseTimerOnly();
-
-    isPaused.value = !!activeSessionId.value;
-
-    if (activeSessionId.value) {
-        successMessage.value = 'GPS tracking paused. Your journey is still active.';
-    }
-}
-
+// ===== Start / Stop =====
 async function startTracking() {
     errorMessage.value = '';
     successMessage.value = '';
 
     if (!selectedPatient.value) {
-        errorMessage.value = 'Please select a patient first.';
+        errorMessage.value = 'Please select a customer first.';
         return;
     }
 
     if (!selectedPatientData.value?.has_consent) {
-        errorMessage.value =
-            'Current patient consent is required before tracking.';
+        errorMessage.value = 'Current customer consent is required before tracking.';
         return;
     }
 
     if (isSaving.value || activeSessionId.value) return;
 
-    if (props.routePoints.length < 2) {
-        errorMessage.value = 'Not enough demonstration GPS coordinates.';
-        return;
-    }
-
     isSaving.value = true;
 
     try {
-        const response = await axios.post(
-            route('gps-tracker.start'),
-            {
-                patient_id: selectedPatient.value,
-                device_id: selectedDevice.value || null,
-            }
-        );
+        const response = await axios.post(route('gps-tracker.start'), {
+            patient_id: selectedPatient.value,
+            device_id: selectedDevice.value || null,
+        });
 
         if (!response.data?.session_id) {
             throw new Error('The server did not return a journey ID.');
         }
 
         activeSessionId.value = response.data.session_id;
+        elapsedSeconds.value = 0;
+        startElapsedTimer(response.data.started_at || new Date());
+        points.value = [];
+        lastGpsAt.value = null;
 
-        currentIndex.value = 0;
-        distanceMeters.value = 0;
-        currentPoint.value = props.routePoints[0];
-        travelledPoints = [currentPoint.value];
-
-        updateMap();
-
-        const saved = await saveLocation();
-
-        if (!saved) {
-            throw new Error(
-                errorMessage.value || 'Could not save the first GPS location.'
-            );
-        }
-
-        successMessage.value = 'GPS journey started successfully.';
-
-        startSimulation();
-
+        successMessage.value = 'GPS journey started. Waiting for shoe GPS points...';
     } catch (error) {
-        if (activeSessionId.value) {
-            isTracking.value = false;
-            isPaused.value = true;
-        }
-
         errorMessage.value =
             error.response?.data?.message ||
             error.response?.data?.errors?.patient_id?.[0] ||
-            error.response?.data?.errors?.device_id?.[0] ||
+            response?.data?.errors?.device_id?.[0] ||
             error.message ||
             'Could not start the GPS journey.';
-
     } finally {
         isSaving.value = false;
     }
@@ -387,350 +283,196 @@ async function startTracking() {
 async function stopTracking() {
     if (!activeSessionId.value || isSaving.value) return;
 
-    pauseTimerOnly();
-
     isSaving.value = true;
     errorMessage.value = '';
     successMessage.value = '';
 
     try {
-        if (movementPromise) {
-            await movementPromise;
-        }
-
-        if (errorMessage.value) {
-            throw new Error(errorMessage.value);
-        }
-
-        const saved = await saveLocation();
-
-        if (!saved) {
-            throw new Error(
-                errorMessage.value || 'Could not save the final location.'
-            );
-        }
-
-        const response = await axios.post(
-            route('gps-tracker.stop', activeSessionId.value)
-        );
-
-        if (!response.data?.session_id) {
-            throw new Error('The server did not confirm journey completion.');
-        }
+        await axios.post(route('gps-tracker.stop', activeSessionId.value));
 
         activeSessionId.value = null;
-        isTracking.value = false;
-        isPaused.value = false;
-
+        pauseTimerOnly();
+        startedAt.value = null;
         successMessage.value = 'GPS journey completed successfully.';
-
     } catch (error) {
-        isTracking.value = false;
-        isPaused.value = true;
-
         errorMessage.value =
             error.response?.data?.message ||
             error.message ||
             'Could not stop the GPS journey. Please try again.';
-
     } finally {
         isSaving.value = false;
     }
 }
 
 onMounted(() => {
-    const firstPoint = currentPoint.value;
-
-    map = L.map(mapContainer.value).setView(
-        [Number(firstPoint.lat), Number(firstPoint.lng)],
-        16
-    );
-
-    L.tileLayer(
-        'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-        {
-            attribution: '&copy; OpenStreetMap contributors',
-            maxZoom: 19,
-        }
-    ).addTo(map);
-
-    marker = L.circleMarker(
-        [Number(firstPoint.lat), Number(firstPoint.lng)],
-        {
-            radius: 10,
-            color: '#ffffff',
-            weight: 3,
-            fillColor: '#16a34a',
-            fillOpacity: 1,
-        }
-    ).addTo(map);
-
-    marker.bindPopup('BioStep Smart Shoe');
-
-    routeLine = L.polyline(
-        travelledPoints.length
-            ? travelledPoints.map(point => [Number(point.lat), Number(point.lng)])
-            : [[Number(firstPoint.lat), Number(firstPoint.lng)]],
-        {
-            color: '#16a34a',
-            weight: 5,
-            opacity: 0.8,
-        }
-    ).addTo(map);
-
-    // Restore an existing journey automatically when there is only one.
-    if (props.activeSessions.length === 1) {
+    initMap();
+    if (props.activeSessions.length >= 1) {
         restoreActiveSession(props.activeSessions[0]);
     }
-
-    setTimeout(updateCurrentMapSize, 200);
+    pollTimer = setInterval(pollLatest, POLL_MS);
 });
 
 onUnmounted(() => {
-    pauseTimerOnly();
-
-    if (map) {
-        map.remove();
-        map = null;
-    }
+    if (pollTimer) clearInterval(pollTimer);
+    stopElapsedTimer();
+    if (map) { map.remove(); map = null; }
 });
 </script>
 
 <template>
-    <div class="min-h-screen bg-gray-50 p-4 sm:p-6">
-        <div class="mx-auto max-w-7xl space-y-6">
+    <Head title="GPS Tracker" />
 
-            <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+    <AuthenticatedLayout>
+        <div class="mx-auto max-w-7xl space-y-6 pb-10">
+            <!-- Header Banner -->
+            <div
+                :class="[
+                    'rounded-2xl border p-6 shadow-xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4',
+                    isDark
+                        ? 'bg-gradient-to-r from-[#0A2540] via-[#0D47A1] to-[#1B9AF7] border-[#38BDF8]/40'
+                        : 'bg-gradient-to-r from-[#0D47A1] via-[#1B9AF7] to-[#38BDF8] border-white/50 text-white'
+                ]"
+            >
                 <div>
-                    <h1 class="text-2xl font-bold text-gray-900">GPS Tracker</h1>
-                    <p class="mt-1 text-sm text-gray-500">
-                        Monitor patient location and movement.
-                    </p>
+                    <p class="text-xs font-bold uppercase tracking-widest text-sky-200">Live Telemetry</p>
+                    <h2 class="text-2xl font-bold tracking-tight text-white mt-1">GPS Tracker</h2>
+                    <p class="mt-1 text-sm text-sky-100/90">Real GPS tracking from the smart shoe.</p>
                 </div>
 
-                <div class="flex flex-wrap gap-2">
+                <div class="flex flex-wrap items-center gap-2.5">
                     <Link
                         :href="route('gps-history.index')"
-                        class="rounded-lg border border-green-600 px-4 py-2 text-sm font-semibold text-green-700 hover:bg-green-50"
+                        class="inline-flex items-center justify-center rounded-xl bg-white/15 border border-white/30 px-4 py-2 text-xs font-semibold uppercase tracking-wider text-white hover:bg-white/25 transition"
                     >
                         Location History
                     </Link>
-
-                    <span class="rounded-full bg-green-100 px-4 py-2 text-sm font-semibold text-green-700">
+                    <span class="rounded-full bg-white/20 border border-white/40 px-4 py-2 text-xs font-bold uppercase tracking-wider text-white">
                         {{ trackingStatus }}
                     </span>
                 </div>
             </div>
 
-            <!-- Patient and Device Selection -->
-            <div class="rounded-xl border bg-white p-5 shadow-sm">
-                <h2 class="mb-4 font-bold text-gray-900">
-                    Journey Setup
-                </h2>
+            <!-- Journey Setup -->
+            <div :class="['rounded-2xl border p-6 shadow-xl', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                <h3 :class="['text-lg font-bold mb-4', isDark ? 'text-white' : 'text-[#0D47A1]']">Journey Setup</h3>
 
                 <div class="grid gap-5 md:grid-cols-2">
                     <div>
-                        <label class="mb-2 block text-sm font-semibold text-gray-700">
-                            Select Patient
+                        <label class="mb-2 block text-xs font-bold uppercase tracking-wider" :class="isDark ? 'text-sky-200' : 'text-[#0D47A1]'">
+                            Select Customer
                         </label>
-
                         <select
                             v-model="selectedPatient"
                             :disabled="!!activeSessionId || isSaving"
-                            class="w-full rounded-lg border-gray-300"
+                            :class="['w-full rounded-xl px-4 py-2.5 text-sm outline-none transition border', isDark ? 'bg-[#0A2540] border-[#1B4F8A] text-white focus:border-sky-400' : 'bg-sky-50 border-sky-300 text-slate-900 focus:border-[#1B9AF7]']"
                         >
-                            <option value="">Choose a patient</option>
-
-                            <option
-                                v-for="patient in patients"
-                                :key="patient.id"
-                                :value="String(patient.id)"
-                            >
-                                {{ patient.name }} ({{ patient.code }})
+                            <option value="">Choose a customer</option>
+                            <option v-for="p in patients" :key="p.id" :value="String(p.id)">
+                                {{ p.name }} ({{ p.code }})
                             </option>
                         </select>
-
-                        <p
-                            v-if="selectedPatientData"
-                            class="mt-2 text-xs"
-                            :class="selectedPatientData.has_consent ? 'text-green-600' : 'text-red-600'"
-                        >
-                            {{ selectedPatientData.has_consent
-                                ? 'Consent verified'
-                                : 'Current consent required' }}
+                        <p v-if="selectedPatientData" class="mt-2 text-xs font-semibold" :class="selectedPatientData.has_consent ? 'text-emerald-400' : 'text-red-400'">
+                            {{ selectedPatientData.has_consent ? 'Consent verified' : 'Current consent required' }}
                         </p>
                     </div>
 
                     <div>
-                        <label class="mb-2 block text-sm font-semibold text-gray-700">
+                        <label class="mb-2 block text-xs font-bold uppercase tracking-wider" :class="isDark ? 'text-sky-200' : 'text-[#0D47A1]'">
                             Select GPS Device
                         </label>
-
                         <select
                             v-model="selectedDevice"
                             :disabled="!!activeSessionId || isSaving"
-                            class="w-full rounded-lg border-gray-300"
+                            :class="['w-full rounded-xl px-4 py-2.5 text-sm outline-none transition border', isDark ? 'bg-[#0A2540] border-[#1B4F8A] text-white focus:border-sky-400' : 'bg-sky-50 border-sky-300 text-slate-900 focus:border-[#1B9AF7]']"
                         >
-                            <option value="">Demo GPS (No physical device)</option>
-
-                            <option
-                                v-for="device in availableDevices"
-                                :key="device.id"
-                                :value="String(device.id)"
-                            >
-                                {{ device.serial }} - {{ device.side }}
+                            <option value="">No physical device (manual test)</option>
+                            <option v-for="d in availableDevices" :key="d.id" :value="String(d.id)">
+                                {{ d.serial }} - {{ d.side }}
                             </option>
                         </select>
                     </div>
                 </div>
 
-                <p class="mt-4 text-xs text-gray-400">
-                    Patient consent is required before recording a location journey.
+                <p class="mt-4 text-xs" :class="isDark ? 'text-sky-200/60' : 'text-slate-500'">
+                    Customer consent is required before recording a location journey.
                 </p>
             </div>
 
             <!-- Messages -->
-            <div
-                v-if="errorMessage"
-                class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700"
-            >
-                {{ errorMessage }}
-            </div>
-
-            <div
-                v-if="successMessage"
-                class="rounded-lg border border-green-200 bg-green-50 p-4 text-sm text-green-700"
-            >
-                {{ successMessage }}
-            </div>
-
-            <!-- Device Information -->
-            <div class="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
-                <div class="flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                        <p class="text-xs font-medium uppercase tracking-wide text-gray-400">
-                            Connected device
-                        </p>
-
-                        <h2 class="mt-1 text-lg font-bold text-gray-800">
-                            {{ deviceName }}
-                        </h2>
-
-                        <p class="mt-1 text-xs text-gray-500">
-                            Simulated GPS device
-                        </p>
-                    </div>
-
-                    <div class="text-right">
-                        <p class="text-sm text-gray-500">Battery level</p>
-                        <p class="text-xl font-bold text-green-600">
-                            {{ batteryLevel }}%
-                        </p>
-                    </div>
-                </div>
-            </div>
+            <div v-if="errorMessage" class="rounded-xl border border-red-400/40 bg-red-500/15 p-4 text-sm text-red-300">{{ errorMessage }}</div>
+            <div v-if="successMessage" class="rounded-xl border border-emerald-400/40 bg-emerald-500/15 p-4 text-sm text-emerald-300">{{ successMessage }}</div>
 
             <!-- Statistics -->
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div class="rounded-xl border bg-white p-5 shadow-sm">
-                    <p class="text-sm text-gray-500">Current speed</p>
-                    <p class="mt-2 text-3xl font-bold text-gray-900">
-                        {{ speedKmh }}
-                        <span class="text-sm text-gray-400">km/h</span>
-                    </p>
+            <div class="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Duration</p>
+                    <p class="mt-2 text-2xl font-extrabold font-mono" :class="isDark ? 'text-sky-300' : 'text-[#0D47A1]'">{{ formattedElapsed }}</p>
                 </div>
-
-                <div class="rounded-xl border bg-white p-5 shadow-sm">
-                    <p class="text-sm text-gray-500">Distance travelled</p>
-                    <p class="mt-2 text-3xl font-bold text-gray-900">
-                        {{ distanceKm }}
-                        <span class="text-sm text-gray-400">km</span>
-                    </p>
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Current speed</p>
+                    <p class="mt-2 text-3xl font-extrabold" :class="isDark ? 'text-sky-300' : 'text-[#0D47A1]'">{{ speedKmh }} <span class="text-sm font-normal">km/h</span></p>
                 </div>
-
-                <div class="rounded-xl border bg-white p-5 shadow-sm">
-                    <p class="text-sm text-gray-500">GPS accuracy</p>
-                    <p class="mt-2 text-3xl font-bold text-gray-900">
-                        {{ gpsAccuracy }}
-                        <span class="text-sm text-gray-400">m</span>
-                    </p>
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Distance travelled</p>
+                    <p class="mt-2 text-3xl font-extrabold" :class="isDark ? 'text-sky-300' : 'text-[#0D47A1]'">{{ distanceKm }} <span class="text-sm font-normal">km</span></p>
                 </div>
-
-                <div class="rounded-xl border bg-white p-5 shadow-sm">
-                    <p class="text-sm text-gray-500">Battery</p>
-                    <p class="mt-2 text-3xl font-bold text-green-600">
-                        {{ batteryLevel }}%
-                    </p>
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">GPS accuracy (HDOP)</p>
+                    <p class="mt-2 text-3xl font-extrabold" :class="isDark ? 'text-sky-300' : 'text-[#0D47A1]'">{{ gpsAccuracy }}</p>
                 </div>
             </div>
 
             <!-- Map -->
-            <div class="overflow-hidden rounded-xl border bg-white shadow-sm">
-                <div class="flex flex-wrap items-center justify-between gap-3 border-b p-5">
+            <div :class="['rounded-2xl border shadow-xl overflow-hidden', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                <div :class="['flex flex-wrap items-center justify-between gap-3 border-b p-5', isDark ? 'border-[#1B4F8A]' : 'border-sky-200']">
                     <div>
-                        <h2 class="font-bold text-gray-900">Live Location</h2>
-                        <p class="mt-1 text-xs text-gray-500">
-                            Simulated GPS movement around Addis Ababa
+                        <h3 :class="['text-lg font-bold', isDark ? 'text-white' : 'text-[#0D47A1]']">Live Location</h3>
+                        <p class="mt-0.5 text-xs" :class="isDark ? 'text-sky-200/70' : 'text-slate-500'">
+                            Real GPS coordinates sent by the shoe (every 2s poll)
                         </p>
                     </div>
-
-                    <span class="rounded-full bg-green-50 px-3 py-1 text-xs font-semibold text-green-700">
-                        DEMO MODE
+                    <span class="rounded-full bg-emerald-500/20 border border-emerald-400/40 px-3 py-1 text-xs font-bold text-emerald-300">
+                        {{ points.length }} POINTS
                     </span>
                 </div>
 
                 <div ref="mapContainer" class="z-0 h-[450px] w-full"></div>
 
-                <div class="border-t p-4">
-                    <p class="text-xs text-gray-500">Current coordinates</p>
-                    <p class="mt-1 font-mono text-sm font-semibold text-gray-800">
-                        {{ coordinates }}
-                    </p>
+                <div :class="['border-t p-4 flex flex-wrap items-center justify-between gap-3', isDark ? 'border-[#1B4F8A]' : 'border-sky-200']">
+                    <div>
+                        <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Current coordinates</p>
+                        <p class="mt-1 font-mono text-sm font-bold" :class="isDark ? 'text-sky-100' : 'text-slate-800'">{{ coordinates }}</p>
+                    </div>
+                    <div class="text-right">
+                        <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Last GPS update</p>
+                        <p class="mt-1 text-sm font-semibold" :class="isDark ? 'text-sky-100' : 'text-slate-800'">{{ formattedLastGpsAt }}</p>
+                    </div>
                 </div>
             </div>
 
             <!-- Controls -->
-            <div class="rounded-xl border bg-white p-5 shadow-sm">
-                <h2 class="font-bold text-gray-900">Tracking Controls</h2>
-
+            <div :class="['rounded-2xl border p-6 shadow-xl', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                <h3 :class="['text-lg font-bold', isDark ? 'text-white' : 'text-[#0D47A1]']">Tracking Controls</h3>
                 <div class="mt-4 flex flex-wrap gap-3">
                     <button
                         @click="startTracking"
-                        :disabled="isTracking || !!activeSessionId || isSaving"
-                        class="rounded-lg bg-green-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-green-700 disabled:opacity-50"
+                        :disabled="!!activeSessionId || isSaving"
+                        class="rounded-xl bg-gradient-to-r from-[#0D47A1] via-[#1B9AF7] to-[#38BDF8] px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-white shadow-lg hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed transition"
                     >
-                        Start Journey
+                        Start GPS Session
                     </button>
-
-                    <button
-                        @click="pauseTracking"
-                        :disabled="!isTracking || isSaving"
-                        class="rounded-lg bg-yellow-500 px-5 py-2.5 text-sm font-semibold text-white hover:bg-yellow-600 disabled:opacity-50"
-                    >
-                        Pause
-                    </button>
-
-                    <button
-                        @click="startSimulation"
-                        :disabled="!activeSessionId || isTracking || isSaving"
-                        class="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                    >
-                        Resume
-                    </button>
-
                     <button
                         @click="stopTracking"
                         :disabled="!activeSessionId || isSaving"
-                        class="rounded-lg bg-red-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                        class="rounded-xl bg-red-600 px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-white hover:bg-red-500 disabled:opacity-40 disabled:cursor-not-allowed transition"
                     >
-                        {{ isSaving ? 'Please wait...' : 'Stop Journey' }}
+                        {{ isSaving ? 'Please wait...' : 'Stop GPS Session' }}
                     </button>
                 </div>
-
-                <p class="mt-4 text-xs text-gray-400">
-                    Demo mode: simulated coordinates update every three seconds and are saved to the database.
+                <p class="mt-4 text-xs" :class="isDark ? 'text-sky-200/60' : 'text-slate-500'">
+                    The ESP32 sends real GPS points to <code>POST /api/v1/device/gps</code>. The map updates automatically every 2 seconds.
                 </p>
             </div>
         </div>
-    </div>
+    </AuthenticatedLayout>
 </template>

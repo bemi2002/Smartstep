@@ -3,91 +3,75 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\Device;
 use App\Models\GaitSession;
 use App\Models\Telemetry;
-use Illuminate\Http\JsonResponse;
+use App\Services\AlertService;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Validator;
 
 class DeviceTelemetryController extends Controller
 {
-    public function store(Request $request): JsonResponse
+    public function store(Request $request)
     {
+        /** @var Device|null $device */
         $device = $request->attributes->get('device');
 
-        if (!$device) {
-            return response()->json([
-                'message' => 'Device authentication failed.',
-            ], 401);
+        if (!$device instanceof Device) {
+            return response()->json(['message' => 'Device not authenticated.'], 401);
         }
 
-        $validator = Validator::make($request->all(), [
-            'session_id' => ['required', 'integer', 'exists:gait_sessions,id'],
-            'recorded_at' => ['required', 'date'],
-
-            'fsr_heel' => ['nullable', 'numeric', 'min:0'],
-            'fsr_toe' => ['nullable', 'numeric', 'min:0'],
-            'fsr_met1' => ['nullable', 'numeric', 'min:0'],
-            'fsr_met5' => ['nullable', 'numeric', 'min:0'],
-
+        $validated = $request->validate([
+            'fsr_heel' => ['nullable', 'numeric'],
+            'fsr_toe' => ['nullable', 'numeric'],
+            'fsr_met1' => ['nullable', 'numeric'],
+            'fsr_met5' => ['nullable', 'numeric'],
             'ax' => ['nullable', 'numeric'],
             'ay' => ['nullable', 'numeric'],
             'az' => ['nullable', 'numeric'],
-
             'gx' => ['nullable', 'numeric'],
             'gy' => ['nullable', 'numeric'],
             'gz' => ['nullable', 'numeric'],
-
-            'hr' => ['nullable', 'integer', 'between:1,255'],
-            'skin_temp_c' => ['nullable', 'numeric', 'between:0,100'],
-            'battery_pct' => ['nullable', 'integer', 'between:0,100'],
+            'hr' => ['nullable', 'integer', 'min:0', 'max:300'],
+            'skin_temp_c' => ['nullable', 'numeric'],
+            'skin_temp_left_c' => ['nullable', 'numeric'],
+            'skin_temp_right_c' => ['nullable', 'numeric'],
+            'battery_pct' => ['nullable', 'integer', 'min:0', 'max:100'],
+            'recorded_at' => ['nullable', 'date'],
         ]);
 
-        if ($validator->fails()) {
+        if (!$device->patient_id) {
             return response()->json([
-                'message' => 'Invalid telemetry data.',
-                'errors' => $validator->errors(),
+                'message' => 'This device is not assigned to a customer.',
             ], 422);
         }
 
-        $session = GaitSession::findOrFail($request->session_id);
+        $session = GaitSession::where('patient_id', $device->patient_id)
+            ->whereNull('ended_at')
+            ->where('type', '!=', 'gps_tracking')
+            ->latest('started_at')
+            ->first();
 
-        if (!in_array($device->id, [
-            $session->left_device_id,
-            $session->right_device_id,
-        ])) {
+        if (!$session) {
             return response()->json([
-                'message' => 'This device is not assigned to the gait session.',
-            ], 403);
+                'message' => 'No active gait session for this customer.',
+            ], 422);
         }
-
-        $data = $validator->validated();
-
-        unset($data['session_id']);
-
-        $data['device_id'] = $device->id;
 
         $telemetry = Telemetry::create([
-            ...$data,
+            ...$validated,
             'session_id' => $session->id,
+            'device_id' => $device->id,
+            'recorded_at' => $validated['recorded_at'] ?? now(),
         ]);
 
-        if (isset($data['battery_pct'])) {
-            $device->update([
-                'battery_pct' => $data['battery_pct'],
-                'last_seen_at' => now(),
-            ]);
-        } else {
-            $device->update([
-                'last_seen_at' => now(),
-            ]);
-        }
+        $device->markSeen($validated['battery_pct'] ?? null);
+
+        AlertService::checkTelemetry($telemetry);
 
         return response()->json([
-            'message' => 'Telemetry received successfully.',
+            'message' => 'Telemetry stored.',
             'telemetry_id' => $telemetry->id,
-            'device_serial' => $device->serial,
-            'recorded_at' => $telemetry->recorded_at,
+            'session_id' => $session->id,
         ], 201);
     }
 }

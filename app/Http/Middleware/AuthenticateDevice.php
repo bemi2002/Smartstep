@@ -5,6 +5,7 @@ namespace App\Http\Middleware;
 use App\Models\Device;
 use Closure;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
 use Symfony\Component\HttpFoundation\Response;
 
 class AuthenticateDevice
@@ -19,11 +20,16 @@ class AuthenticateDevice
             ], 401);
         }
 
+        // Since tokens are stored with Hash::make (bcrypt), we can't lookup by hash directly.
+        // Iterate devices with a token_hash and use Hash::check to verify.
         $device = Device::query()
-            ->where('token_hash', Device::hashToken($plainToken))
-            ->first();
+            ->whereNotNull('token_hash')
+            ->get()
+            ->first(function (Device $candidate) use ($plainToken) {
+                return Hash::check($plainToken, $candidate->token_hash);
+            });
 
-        if (! $device || ! $device->verifyToken($plainToken)) {
+        if (! $device) {
             return response()->json([
                 'message' => 'Invalid or revoked device token.',
             ], 401);

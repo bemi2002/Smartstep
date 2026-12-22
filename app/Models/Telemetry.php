@@ -2,11 +2,13 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class Telemetry extends Model
 {
+    use HasFactory;
+
     protected $table = 'telemetry';
 
     protected $fillable = [
@@ -25,6 +27,8 @@ class Telemetry extends Model
         'gz',
         'hr',
         'skin_temp_c',
+        'skin_temp_left_c',
+        'skin_temp_right_c',
         'battery_pct',
     ];
 
@@ -32,23 +36,26 @@ class Telemetry extends Model
     {
         return [
             'recorded_at' => 'datetime',
-            'fsr_heel' => 'float',
-            'fsr_toe' => 'float',
-            'fsr_met1' => 'float',
-            'fsr_met5' => 'float',
-            'hr' => 'float',
-            'skin_temp_c' => 'float',
-            'battery_pct' => 'integer',
         ];
     }
 
-    public function gaitSession(): BelongsTo
+    public function session()
     {
         return $this->belongsTo(GaitSession::class, 'session_id');
     }
 
-    public function device(): BelongsTo
+    public function device()
     {
         return $this->belongsTo(Device::class);
+    }
+
+    // Computed temperature difference (left - right)
+    public function getTempDiffCAttribute(): ?float
+    {
+        if ($this->skin_temp_left_c === null || $this->skin_temp_right_c === null) {
+            return null;
+        }
+
+        return round($this->skin_temp_left_c - $this->skin_temp_right_c, 2);
     }
 }

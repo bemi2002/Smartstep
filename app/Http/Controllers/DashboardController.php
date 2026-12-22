@@ -8,6 +8,7 @@ use App\Models\GaitSession;
 use App\Models\Patient;
 use App\Models\Telemetry;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 class DashboardController extends Controller
@@ -44,7 +45,7 @@ class DashboardController extends Controller
                     ->whereIn('patient_id', $patientIds)
                     ->whereNotNull('left_device_id')
                     ->union(
-                        \DB::table('gait_sessions')
+                        DB::table('gait_sessions')
                             ->select('right_device_id')
                             ->whereIn('patient_id', $patientIds)
                             ->whereNotNull('right_device_id')
@@ -69,11 +70,14 @@ class DashboardController extends Controller
             ->limit(5)
             ->get();
 
-        // Seven-day telemetry activity
-        $activity = Telemetry::query()
-            ->whereHas('gaitSession', function ($query) use ($patientIds) {
+        // Telemetry belonging to visible patients
+        $telemetry = Telemetry::query()
+            ->whereHas('session', function ($query) use ($patientIds) {
                 $query->whereIn('patient_id', $patientIds);
-            })
+            });
+
+        // Seven-day telemetry activity
+        $activity = (clone $telemetry)
             ->where('recorded_at', '>=', now()->subDays(6)->startOfDay())
             ->selectRaw('DATE(recorded_at) as date, COUNT(*) as total')
             ->groupBy('date')
@@ -97,10 +101,7 @@ class DashboardController extends Controller
                 'activeSessions' => (clone $sessions)
                     ->whereNull('ended_at')
                     ->count(),
-                'todayTelemetry' => Telemetry::query()
-                    ->whereHas('gaitSession', function ($query) use ($patientIds) {
-                        $query->whereIn('patient_id', $patientIds);
-                    })
+                'todayTelemetry' => (clone $telemetry)
                     ->whereDate('recorded_at', today())
                     ->count(),
                 'unacknowledgedAlerts' => (clone $alerts)

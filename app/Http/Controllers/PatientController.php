@@ -36,10 +36,12 @@ class PatientController extends Controller
         }
 
         return Inertia::render('Patients/Index', [
-            'patients' => $query->paginate(10)->withQueryString(),
+            'patients' => $query->paginate(20)->withQueryString(),
             'filters' => [
                 'search' => $request->string('search')->toString(),
             ],
+            'clinicians' => $this->clinicianOptions($user),
+            'users' => $this->userOptions($user),
         ]);
     }
 
@@ -77,7 +79,7 @@ class PatientController extends Controller
         $patient = Patient::create($validated);
 
         return Redirect::route('patients.show', $patient)
-            ->with('success', 'Patient created successfully. Record consent explicitly before enabling emergency SMS.');
+            ->with('success', 'Customer created successfully. Record consent explicitly before enabling emergency SMS.');
     }
 
     public function show(Request $request, Patient $patient): Response
@@ -150,7 +152,7 @@ class PatientController extends Controller
         $patient->update($validated);
 
         return Redirect::route('patients.show', $patient)
-            ->with('success', 'Patient updated successfully.');
+            ->with('success', 'Customer updated successfully.');
     }
 
     public function grantConsent(Request $request, Patient $patient): RedirectResponse
@@ -182,7 +184,7 @@ class PatientController extends Controller
         ]);
 
         return Redirect::route('patients.show', $patient)
-            ->with('success', 'Patient consent recorded successfully.');
+            ->with('success', 'Customer consent recorded successfully.');
     }
 
     public function withdrawConsent(Request $request, Patient $patient): RedirectResponse
@@ -202,7 +204,7 @@ class PatientController extends Controller
         ]);
 
         return Redirect::route('patients.show', $patient)
-            ->with('success', 'Patient consent withdrawn. Future emergency SMS notifications are disabled for this patient.');
+            ->with('success', 'Customer consent withdrawn. Future emergency SMS notifications are disabled for this customer.');
     }
 
     public function destroy(Request $request, Patient $patient): RedirectResponse
@@ -218,12 +220,12 @@ class PatientController extends Controller
         } catch (QueryException) {
             return Redirect::back()->with(
                 'error',
-                'This patient cannot be deleted because related monitoring or clinical records exist.'
+                'This customer cannot be deleted because related monitoring or clinical records exist.'
             );
         }
 
         return Redirect::route('patients.index')
-            ->with('success', 'Patient deleted successfully.');
+            ->with('success', 'Customer deleted successfully.');
     }
 
     private function validatePatient(Request $request, ?Patient $patient = null): array
@@ -298,7 +300,7 @@ class PatientController extends Controller
             $relationObj = $patient->{$relation}();
 
             if (method_exists($relationObj, 'exists') && $relationObj->exists()) {
-                return "This patient cannot be deleted because {$label} are linked to this record.";
+                return "This customer cannot be deleted because {$label} are linked to this record.";
             }
         }
 

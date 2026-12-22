@@ -25,6 +25,11 @@ class GaitEvent extends Model
         ];
     }
 
+    public function session(): BelongsTo
+    {
+        return $this->belongsTo(GaitSession::class, 'session_id');
+    }
+
     public function gaitSession(): BelongsTo
     {
         return $this->belongsTo(GaitSession::class, 'session_id');

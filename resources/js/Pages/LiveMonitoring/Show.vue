@@ -1,96 +1,106 @@
-
 <script setup>
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout.vue';
 import { Head, Link } from '@inertiajs/vue3';
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { computed, ref, onMounted, onUnmounted } from 'vue';
 import axios from 'axios';
 
 const props = defineProps({
-    session: {
-        type: Object,
-        required: true,
-    },
-    gaitEvents: {
-        type: Array,
-        default: () => [],
-    },
+    session: { type: Object, required: true },
+    latestTelemetry: { type: Object, default: null },
+    gaitEvents: { type: Array, default: () => [] },
+    devices: { type: Array, default: () => [] },
 });
+
+const getInitialTheme = () => {
+    if (typeof window === 'undefined') return 'dark';
+    return localStorage.getItem('smartstep_theme') === 'light' ? 'light' : 'dark';
+};
+const theme = ref(getInitialTheme());
+const syncTheme = () => { theme.value = getInitialTheme(); };
+
+const isDark = computed(() => theme.value === 'dark');
 
 const formatEventTime = (value) => {
     if (!value) return 'Unknown time';
-
     const date = new Date(value);
-
-    return Number.isNaN(date.getTime())
-        ? value
-        : date.toLocaleTimeString();
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleTimeString();
 };
 
-const readings = ref({
-    heel: 10,
-    bigToe: 5,
-    met1: 10,
-    met5: 5,
-    heartRate: 78,
-    temperature: 32.5,
-    ax: 0.12,
-    ay: 0.25,
-    az: 1.02,
-    gx: 0.10,
-    gy: 0.20,
-    gz: 0.34,
-    battery: 92,
-    steps: 0,
+const formatDateTime = (value) => {
+    if (!value) return 'Never';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+};
+
+// Live data state (initialized from props, updated via polling)
+const telemetry = ref(props.latestTelemetry);
+const events = ref(props.gaitEvents ?? []);
+const deviceList = ref(props.devices ?? []);
+const lastPollAt = ref(new Date());
+const pollingError = ref('');
+const sessionEndedAt = ref(props.session.ended_at ?? null);
+
+const pollTimer = ref(null);
+const POLL_MS = 2000;
+
+const pollLatest = async () => {
+    try {
+        const { data } = await axios.get(route('live-monitoring.latest', props.session.id));
+        telemetry.value = data.latest_telemetry;
+        events.value = data.events ?? [];
+        deviceList.value = data.devices ?? [];
+        sessionEndedAt.value = data.session_ended_at;
+        lastPollAt.value = new Date();
+        pollingError.value = '';
+    } catch (error) {
+        pollingError.value =
+            error.response?.data?.message || 'Unable to refresh live data.';
+    }
+};
+
+onMounted(() => {
+    syncTheme();
+    window.addEventListener('smartstep-theme-changed', syncTheme);
+
+    // Initial poll after mount, then every 2s
+    pollLatest();
+    pollTimer.value = setInterval(pollLatest, POLL_MS);
 });
 
-const fogDetected = ref(false);
-const connectionStatus = ref('Connected');
-const saveStatus = ref('Waiting for first reading...');
-const saveError = ref('');
+onUnmounted(() => {
+    window.removeEventListener('smartstep-theme-changed', syncTheme);
+    if (pollTimer.value) clearInterval(pollTimer.value);
+});
 
-const detectedEvents = ref(
-    props.gaitEvents.map(event => ({
-        id: event.id,
-        type: event.type,
-        time: formatEventTime(event.started_at),
-        payload: event.payload ?? {},
-        duration_ms: event.duration_ms,
-        saved: true,
-    }))
-);
+// ===== Derived readings from latest telemetry =====
+const readings = computed(() => {
+    const t = telemetry.value || {};
+    const left = t.skin_temp_left_c ?? t.skin_temp_c ?? null;
+    const right = t.skin_temp_right_c ?? null;
+    const tempDiff =
+        left !== null && right !== null
+            ? Number((Number(left) - Number(right)).toFixed(2))
+            : null;
 
-const eventSaveStatus = ref('Waiting for gait events...');
-
-const fallTestRunning = ref(false);
-const fallStatus = ref('Ready for fall simulation');
-const fallStage = ref('Ready');
-
-let simulationTimer = null;
-let telemetryTimer = null;
-let fogTimer = null;
-
-let stepCount = 0;
-let currentPhase = 'swing';
-let phaseStartedAt = Date.now();
-let lastFogEventAt = 0;
-let phaseTransitionInProgress = false;
-let telemetrySaving = false;
-let componentUnmounted = false;
-
-// FOG duration tracking
-let fogEpisodeStartedAt = null;
-let fogEventSaving = false;
-
-const SAMPLE_INTERVAL = 100;
-const TELEMETRY_INTERVAL = 500;
-
-const HEEL_CONTACT_MS = 150;
-const MID_STANCE_MS = 250;
-const TOE_OFF_MS = 150;
-const SWING_MS = 450;
-
-const SIMULATED_STANCE_DURATION =
-    HEEL_CONTACT_MS + MID_STANCE_MS;
+    return {
+        heel: Number(t.fsr_heel ?? 0),
+        bigToe: Number(t.fsr_toe ?? 0),
+        met1: Number(t.fsr_met1 ?? 0),
+        met5: Number(t.fsr_met5 ?? 0),
+        heartRate: t.hr ?? null,
+        tempLeft: left,
+        tempRight: right,
+        tempDiff,
+        ax: t.ax ?? 0,
+        ay: t.ay ?? 0,
+        az: t.az ?? 0,
+        gx: t.gx ?? 0,
+        gy: t.gy ?? 0,
+        gz: t.gz ?? 0,
+        battery: t.battery_pct ?? 0,
+        recordedAt: t.recorded_at ?? null,
+    };
+});
 
 const pressureSensors = computed(() => [
     { name: 'Heel', value: readings.value.heel },
@@ -99,955 +109,368 @@ const pressureSensors = computed(() => [
     { name: '5th Metatarsal', value: readings.value.met5 },
 ]);
 
+// ===== Derived events =====
+const normalizedEvents = computed(() =>
+    (events.value || []).map(event => ({
+        id: event.id,
+        type: event.type,
+        time: formatEventTime(event.started_at),
+        payload: event.payload ?? {},
+        duration_ms: event.duration_ms,
+    }))
+);
+
 const suspectedFallCount = computed(() =>
-    detectedEvents.value.filter(
-        event => event.type === 'suspected_fall'
-    ).length
+    normalizedEvents.value.filter(e => e.type === 'suspected_fall').length
 );
 
 const fogEvents = computed(() =>
-    detectedEvents.value.filter(
-        event => event.type === 'fog' &&
-            Number.isFinite(Number(event.duration_ms)) &&
-            event.duration_ms !== null
+    normalizedEvents.value.filter(
+        e => e.type === 'fog' && Number.isFinite(Number(e.duration_ms)) && e.duration_ms !== null
     )
 );
 
 const stanceEvents = computed(() =>
-    detectedEvents.value.filter(
-        event => event.type === 'toe_off' &&
-            Number.isFinite(Number(event.duration_ms)) &&
-            event.duration_ms !== null
+    normalizedEvents.value.filter(
+        e => e.type === 'toe_off' && Number.isFinite(Number(e.duration_ms)) && e.duration_ms !== null
     )
 );
 
 const averageFogDuration = computed(() => {
     if (!fogEvents.value.length) return 0;
-
-    const total = fogEvents.value.reduce(
-        (sum, event) => sum + Number(event.duration_ms),
-        0
-    );
-
+    const total = fogEvents.value.reduce((sum, e) => sum + Number(e.duration_ms), 0);
     return total / fogEvents.value.length;
 });
 
 const longestFogDuration = computed(() => {
     if (!fogEvents.value.length) return 0;
-
-    return Math.max(
-        ...fogEvents.value.map(event => Number(event.duration_ms))
-    );
+    return Math.max(...fogEvents.value.map(e => Number(e.duration_ms)));
 });
 
 const averageStanceDuration = computed(() => {
     if (!stanceEvents.value.length) return 0;
-
-    const total = stanceEvents.value.reduce(
-        (sum, event) => sum + Number(event.duration_ms),
-        0
-    );
-
+    const total = stanceEvents.value.reduce((sum, e) => sum + Number(e.duration_ms), 0);
     return total / stanceEvents.value.length;
 });
 
-const formatDuration = (milliseconds) => {
-    if (!Number.isFinite(milliseconds) || milliseconds <= 0) {
-        return '0.00 s';
-    }
-
-    return `${(milliseconds / 1000).toFixed(2)} s`;
+const formatDuration = (ms) => {
+    if (!Number.isFinite(ms) || ms <= 0) return '0.00 s';
+    return `${(ms / 1000).toFixed(2)} s`;
 };
 
-const randomValue = (min, max) => {
-    return Math.floor(min + Math.random() * (max - min + 1));
-};
-
-const wait = (milliseconds) => {
-    return new Promise(resolve => setTimeout(resolve, milliseconds));
-};
-
-const getCurrentPhaseDuration = () => {
-    switch (currentPhase) {
-        case 'heel_contact':
-            return HEEL_CONTACT_MS;
-        case 'mid_stance':
-            return MID_STANCE_MS;
-        case 'toe_off':
-            return TOE_OFF_MS;
-        default:
-            return SWING_MS;
-    }
-};
-
-const saveEvent = async (type, payload = {}, durationMs = null) => {
-    if (props.session.ended_at) return false;
-
-    const eventPayload = {
-        type,
-        started_at: new Date().toISOString(),
-        payload,
-    };
-
-    if (durationMs !== null) {
-        eventPayload.duration_ms = Math.round(durationMs);
-    }
-
-    try {
-        const response = await axios.post(
-            route('gait-events.store', props.session.id),
-            eventPayload
-        );
-
-        const savedEvent = response.data?.event;
-
-        detectedEvents.value.unshift({
-            id: savedEvent?.id ?? null,
-            type,
-            time: savedEvent?.started_at
-                ? formatEventTime(savedEvent.started_at)
-                : new Date().toLocaleTimeString(),
-            payload,
-            duration_ms: durationMs !== null
-                ? Math.round(durationMs)
-                : null,
-            saved: true,
-        });
-
-        detectedEvents.value = detectedEvents.value.slice(0, 20);
-        eventSaveStatus.value = 'Gait events saved successfully';
-
-        return true;
-    } catch (error) {
-        console.error('Gait event saving failed:', error);
-
-        eventSaveStatus.value =
-            error.response?.data?.message ||
-            'Could not save gait event.';
-
-        return false;
-    }
-};
-
-const advanceWalkingPhase = async () => {
-    if (phaseTransitionInProgress || fallTestRunning.value) return;
-
-    phaseTransitionInProgress = true;
-
-    try {
-        const now = Date.now();
-
-        if (currentPhase === 'swing') {
-            currentPhase = 'heel_contact';
-            phaseStartedAt = now;
-
-            stepCount++;
-            readings.value.steps = stepCount;
-
-            await saveEvent('heel_strike', {
-                heel_pressure: readings.value.heel,
-                detection_method: 'simulated_gait_cycle',
-            });
-
-            await saveEvent('step', {
-                step_number: stepCount,
-                detection_method: 'simulated_gait_cycle',
-            });
-
-            return;
-        }
-
-        if (currentPhase === 'heel_contact') {
-            currentPhase = 'mid_stance';
-            phaseStartedAt = now;
-            return;
-        }
-
-        if (currentPhase === 'mid_stance') {
-            currentPhase = 'toe_off';
-            phaseStartedAt = now;
-
-            await saveEvent(
-                'toe_off',
-                {
-                    toe_pressure: readings.value.bigToe,
-                    detection_method: 'simulated_gait_cycle',
-                    duration_description: 'Fixed simulated stance duration',
-                },
-                SIMULATED_STANCE_DURATION
-            );
-
-            return;
-        }
-
-        currentPhase = 'swing';
-        phaseStartedAt = now;
-
-    } finally {
-        phaseTransitionInProgress = false;
-    }
-};
-
-const updateReadings = () => {
-    if (fallTestRunning.value) return;
-
-    const now = Date.now();
-    const elapsed = now - phaseStartedAt;
-
-    if (
-        elapsed >= getCurrentPhaseDuration() &&
-        !phaseTransitionInProgress
-    ) {
-        advanceWalkingPhase();
-    }
-
-    if (currentPhase === 'heel_contact') {
-        readings.value.heel = randomValue(75, 95);
-        readings.value.bigToe = randomValue(5, 20);
-        readings.value.met1 = randomValue(20, 40);
-        readings.value.met5 = randomValue(10, 25);
-    } else if (currentPhase === 'mid_stance') {
-        readings.value.heel = randomValue(45, 65);
-        readings.value.bigToe = randomValue(35, 55);
-        readings.value.met1 = randomValue(60, 85);
-        readings.value.met5 = randomValue(35, 55);
-    } else if (currentPhase === 'toe_off') {
-        readings.value.heel = randomValue(5, 20);
-        readings.value.bigToe = randomValue(5, 20);
-        readings.value.met1 = randomValue(20, 40);
-        readings.value.met5 = randomValue(5, 20);
-    } else {
-        readings.value.heel = randomValue(0, 10);
-        readings.value.bigToe = randomValue(0, 10);
-        readings.value.met1 = randomValue(0, 10);
-        readings.value.met5 = randomValue(0, 10);
-    }
-
-    readings.value.heartRate = randomValue(75, 95);
-
-    readings.value.temperature = Number(
-        (31 + Math.random() * 3).toFixed(1)
-    );
-
-    readings.value.ax = Number(
-        (Math.random() * 2 - 1).toFixed(2)
-    );
-
-    readings.value.ay = Number(
-        (Math.random() * 2 - 1).toFixed(2)
-    );
-
-    readings.value.az = Number(
-        (0.5 + Math.random() * 1.5).toFixed(2)
-    );
-
-    readings.value.gx = Number(
-        (Math.random() * 2 - 1).toFixed(2)
-    );
-
-    readings.value.gy = Number(
-        (Math.random() * 2 - 1).toFixed(2)
-    );
-
-    readings.value.gz = Number(
-        (Math.random() * 2 - 1).toFixed(2)
-    );
-
-    readings.value.battery = Math.max(
-        10,
-        readings.value.battery - 0.0005
-    );
-};
-
-// Save a FOG event when a detected episode ends.
-const detectGaitEvents = async () => {
-    if (fallTestRunning.value || props.session.ended_at) return;
-
-    const now = Date.now();
-
-    if (fogDetected.value) {
-        if (fogEpisodeStartedAt === null) {
-            fogEpisodeStartedAt = now;
-        }
-
-        return;
-    }
-
-    if (
-        fogEpisodeStartedAt !== null &&
-        !fogEventSaving
-    ) {
-        const startedAt = fogEpisodeStartedAt;
-        const duration = now - startedAt;
-
-        fogEpisodeStartedAt = null;
-        fogEventSaving = true;
-
-        try {
-            if (duration > 0) {
-                await saveEvent(
-                    'fog',
-                    {
-                        detection_method: 'simulated_episode_duration',
-                        episode_duration_ms: duration,
-                        note: 'Simulated FOG episode. Not clinically validated.',
-                    },
-                    duration
-                );
-            }
-        } finally {
-            fogEventSaving = false;
-        }
-    }
-};
-
-const simulateFall = async () => {
-    if (
-        props.session.ended_at ||
-        fallTestRunning.value
-    ) {
-        return;
-    }
-
-    fallTestRunning.value = true;
-    fallStatus.value = 'Fall simulation in progress...';
-
-    try {
-        fallStage.value = 'Impact detected';
-
-        readings.value.ax = 2.8;
-        readings.value.ay = 1.9;
-        readings.value.az = 0.4;
-
-        readings.value.gx = 2.5;
-        readings.value.gy = 1.8;
-        readings.value.gz = 2.2;
-
-        readings.value.heel = 0;
-        readings.value.bigToe = 0;
-        readings.value.met1 = 0;
-        readings.value.met5 = 0;
-
-        await wait(700);
-
-        if (componentUnmounted) return;
-
-        fallStage.value = 'Checking post-impact inactivity';
-
-        readings.value.ax = 0.02;
-        readings.value.ay = 0.01;
-        readings.value.az = 0.03;
-
-        readings.value.gx = 0.01;
-        readings.value.gy = 0.01;
-        readings.value.gz = 0.02;
-
-        readings.value.heel = 0;
-        readings.value.bigToe = 0;
-        readings.value.met1 = 0;
-        readings.value.met5 = 0;
-
-        await wait(1800);
-
-        if (componentUnmounted) return;
-
-        fallStage.value = 'Saving suspected fall event';
-
-        const saved = await saveEvent('suspected_fall', {
-            detection_method: 'controlled_demo_simulation',
-            impact_detected: true,
-            post_impact_inactivity_detected: true,
-            simulated: true,
-            note: 'Demonstration only. Not a real sensor-based determination.',
-        });
-
-        if (saved) {
-            fallStatus.value =
-                'Suspected fall event saved. Critical alert created.';
-            fallStage.value = 'Suspected fall alert saved';
-        } else {
-            fallStatus.value =
-                'Could not save the suspected fall event. Check the connection.';
-            fallStage.value = 'Saving failed';
-        }
-
-    } catch (error) {
-        console.error('Fall simulation failed:', error);
-
-        fallStatus.value = 'Fall simulation failed.';
-        fallStage.value = 'Error';
-
-    } finally {
-        fallTestRunning.value = false;
-
-        currentPhase = 'swing';
-        phaseStartedAt = Date.now();
-    }
-};
-
-const saveReadings = async () => {
-    if (props.session.ended_at) {
-        saveStatus.value = 'Session completed';
-        return;
-    }
-
-    if (telemetrySaving) return;
-
-    telemetrySaving = true;
-
-    const payload = {
-        fsr_heel: readings.value.heel,
-        fsr_toe: readings.value.bigToe,
-        fsr_met1: readings.value.met1,
-        fsr_met5: readings.value.met5,
-
-        ax: readings.value.ax,
-        ay: readings.value.ay,
-        az: readings.value.az,
-
-        gx: readings.value.gx,
-        gy: readings.value.gy,
-        gz: readings.value.gz,
-
-        hr: readings.value.heartRate,
-        skin_temp_c: readings.value.temperature,
-        battery_pct: Math.round(readings.value.battery),
-    };
-
-    try {
-        saveStatus.value = 'Saving readings...';
-        saveError.value = '';
-
-        await axios.post(
-            route('gait-sessions.telemetry.store', props.session.id),
-            payload
-        );
-
-        saveStatus.value = 'Readings saved successfully';
-        connectionStatus.value = 'Connected';
-
-    } catch (error) {
-        console.error('Telemetry saving failed:', error);
-
-        connectionStatus.value = 'Connection error';
-        saveStatus.value = 'Could not save readings';
-
-        saveError.value =
-            error.response?.data?.message ||
-            'Unable to save sensor readings. Check your connection.';
-
-    } finally {
-        telemetrySaving = false;
-    }
-};
-
-const simulateAndSave = async () => {
-    if (fallTestRunning.value) return;
-
-    updateReadings();
-    await detectGaitEvents();
-};
-
-onMounted(() => {
-    if (props.session.ended_at) {
-        saveStatus.value = 'Session completed';
-        return;
-    }
-
-    phaseStartedAt = Date.now();
-
-    simulationTimer = setInterval(
-        simulateAndSave,
-        SAMPLE_INTERVAL
-    );
-
-    telemetryTimer = setInterval(
-        saveReadings,
-        TELEMETRY_INTERVAL
-    );
-
-    fogTimer = setInterval(() => {
-        if (!fallTestRunning.value) {
-            fogDetected.value = Math.random() > 0.97;
-        }
-    }, 1000);
+// FOG status derived from recent events (last 5 seconds)
+const fogDetected = computed(() => {
+    const latest = fogEvents.value[0];
+    if (!latest) return false;
+    const started = latest.started_at ? new Date(latest.started_at).getTime() : 0;
+    return Date.now() - started < 5000;
 });
 
-onUnmounted(() => {
-    componentUnmounted = true;
+// ===== Device online status =====
+const anyDeviceOnline = computed(() =>
+    deviceList.value.some(d => d.online)
+);
 
-    if (simulationTimer) clearInterval(simulationTimer);
-    if (telemetryTimer) clearInterval(telemetryTimer);
-    if (fogTimer) clearInterval(fogTimer);
+const connectionStatus = computed(() => {
+    if (sessionEndedAt.value) return 'Session completed';
+    return anyDeviceOnline.value ? 'Connected' : 'Waiting for device';
 });
+
+const connectionClass = computed(() => {
+    if (sessionEndedAt.value) return 'text-slate-400';
+    return anyDeviceOnline.value ? 'text-emerald-400' : 'text-amber-400';
+});
+
+const batteryDisplay = computed(() => {
+    const batt = deviceList.value.find(d => d.battery_pct !== null && d.battery_pct !== undefined)?.battery_pct;
+    return batt ?? readings.value.battery ?? 0;
+});
+
+const lastTelemetryText = computed(() =>
+    readings.value.recordedAt ? formatDateTime(readings.value.recordedAt) : 'Waiting for first reading...'
+);
 </script>
 
 <template>
     <Head title="Live Gait Monitoring" />
 
     <AuthenticatedLayout>
-        <div class="py-8">
-            <div class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-
-                <div class="mb-6 flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                        <h1 class="text-2xl font-bold text-gray-900">
-                            Live Gait Monitoring
-                        </h1>
-
-                        <p class="mt-1 text-sm text-gray-600">
-                            Patient: {{ session.patient?.name ?? 'Unknown Patient' }}
-                        </p>
-
-                        <p class="text-sm text-gray-500">
-                            Session #{{ session.id }}
-                        </p>
-                    </div>
-
-                    <Link
-                        :href="route('live-monitoring.index')"
-                        class="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
-                    >
-                        Back to Monitoring
-                    </Link>
-                </div>
-
-                <div class="mb-6 rounded-lg border border-amber-300 bg-amber-50 p-4">
-                    <p class="font-semibold text-amber-800">
-                        DEMO MODE - SIMULATED SENSOR DATA
-                    </p>
-
-                    <p class="mt-1 text-sm text-amber-700">
-                        Pressure readings and gait events are simulated.
-                        They are not coming from physical SMARTSTEP sensors.
+        <div class="mx-auto max-w-7xl space-y-6 pb-10">
+            <!-- Header Banner -->
+            <div
+                :class="[
+                    'rounded-2xl border p-6 shadow-xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4',
+                    isDark
+                        ? 'bg-gradient-to-r from-[#0A2540] via-[#0D47A1] to-[#1B9AF7] border-[#38BDF8]/40'
+                        : 'bg-gradient-to-r from-[#0D47A1] via-[#1B9AF7] to-[#38BDF8] border-white/50 text-white'
+                ]"
+            >
+                <div>
+                    <p class="text-xs font-bold uppercase tracking-widest text-sky-200">Live Gait Telemetry</p>
+                    <h2 class="text-2xl font-bold tracking-tight text-white mt-1">Live Gait Monitoring</h2>
+                    <p class="mt-1 text-sm text-sky-100/90">
+                        Customer: {{ session.patient?.name ?? 'Unknown Customer' }} · Session #{{ session.id }}
                     </p>
                 </div>
 
-                <div class="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-3">
-                    <div class="rounded-xl bg-white p-5 shadow-sm">
-                        <p class="text-sm text-gray-500">Connection</p>
-                        <p
-                            class="mt-2 font-semibold"
-                            :class="connectionStatus === 'Connected'
-                                ? 'text-green-700'
-                                : 'text-red-600'"
-                        >
-                            {{ connectionStatus }}
-                        </p>
-                    </div>
-
-                    <div class="rounded-xl bg-white p-5 shadow-sm">
-                        <p class="text-sm text-gray-500">Session Status</p>
-                        <p class="mt-2 font-semibold text-green-700">
-                            {{ session.ended_at ? 'Completed' : 'Active' }}
-                        </p>
-                    </div>
-
-                    <div class="rounded-xl bg-white p-5 shadow-sm">
-                        <p class="text-sm text-gray-500">Steps Detected</p>
-                        <p class="mt-2 text-2xl font-bold text-gray-900">
-                            {{ readings.steps }}
-                        </p>
-                    </div>
-                </div>
-
-                <div class="mb-6 rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
-                    <h2 class="font-bold text-gray-900">
-                        Database Synchronization
-                    </h2>
-
-                    <p class="mt-2 text-sm text-gray-600">
-                        {{ saveStatus }}
-                    </p>
-
-                    <p v-if="saveError" class="mt-2 text-sm text-red-600">
-                        {{ saveError }}
-                    </p>
-
-                    <p class="mt-2 text-xs text-gray-400">
-                        Sensor readings are submitted every 500 milliseconds.
-                    </p>
-                </div>
-
-                <div class="mb-6 rounded-xl bg-white p-6 shadow-sm">
-                    <h2 class="mb-5 text-lg font-bold text-gray-900">
-                        Foot Pressure Distribution
-                    </h2>
-
-                    <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
-                        <div v-for="sensor in pressureSensors" :key="sensor.name">
-                            <div class="mb-2 flex justify-between">
-                                <span class="text-sm font-medium text-gray-700">
-                                    {{ sensor.name }}
-                                </span>
-
-                                <span class="text-sm font-bold text-green-700">
-                                    {{ sensor.value }}%
-                                </span>
-                            </div>
-
-                            <div class="h-3 overflow-hidden rounded-full bg-gray-100">
-                                <div
-                                    class="h-full rounded-full bg-green-600 transition-all duration-200"
-                                    :style="{ width: sensor.value + '%' }"
-                                ></div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                    <div class="rounded-xl bg-white p-5 shadow-sm">
-                        <p class="text-sm text-gray-500">Heart Rate</p>
-                        <p class="mt-2 text-3xl font-bold text-gray-900">
-                            {{ readings.heartRate }}
-                            <span class="text-sm font-normal text-gray-500">BPM</span>
-                        </p>
-                        <p class="mt-2 text-xs text-gray-400">MAX30102 sensor</p>
-                    </div>
-
-                    <div class="rounded-xl bg-white p-5 shadow-sm">
-                        <p class="text-sm text-gray-500">Foot Temperature</p>
-                        <p class="mt-2 text-3xl font-bold text-gray-900">
-                            {{ readings.temperature }}°C
-                        </p>
-                        <p class="mt-2 text-xs text-gray-400">DS18B20 sensor</p>
-                    </div>
-
-                    <div class="rounded-xl bg-white p-5 shadow-sm">
-                        <p class="text-sm text-gray-500">Acceleration Z</p>
-                        <p class="mt-2 text-3xl font-bold text-gray-900">
-                            {{ readings.az }}
-                        </p>
-                        <p class="mt-2 text-xs text-gray-400">MPU6050 sensor</p>
-                    </div>
-
-                    <div class="rounded-xl bg-white p-5 shadow-sm">
-                        <p class="text-sm text-gray-500">Gyroscope Z</p>
-                        <p class="mt-2 text-3xl font-bold text-gray-900">
-                            {{ readings.gz }}
-                        </p>
-                        <p class="mt-2 text-xs text-gray-400">MPU6050 sensor</p>
-                    </div>
-                </div>
-
-                <div
-                    class="mb-6 rounded-xl border p-6 shadow-sm"
-                    :class="fogDetected
-                        ? 'border-red-300 bg-red-50'
-                        : 'border-green-200 bg-white'"
+                <Link
+                    :href="route('live-monitoring.index')"
+                    class="inline-flex items-center justify-center rounded-xl bg-white/15 border border-white/30 px-4 py-2 text-xs font-semibold uppercase tracking-wider text-white hover:bg-white/25 transition"
                 >
-                    <h2 class="text-lg font-bold text-gray-900">
-                        Freezing of Gait (FOG) Monitoring
-                    </h2>
+                    Back to Monitoring
+                </Link>
+            </div>
 
-                    <div class="mt-4 flex flex-wrap items-center justify-between gap-4">
-                        <div>
-                            <p
-                                class="text-2xl font-bold"
-                                :class="fogDetected ? 'text-red-700' : 'text-green-700'"
-                            >
-                                {{ fogDetected
-                                    ? 'Possible FOG Event'
-                                    : 'No FOG Event Detected' }}
-                            </p>
+            <!-- Real-Data Notice -->
+            <div class="rounded-xl border border-sky-400/40 bg-sky-500/15 p-4">
+                <p class="font-bold text-sky-300 text-sm">LIVE DEVICE DATA</p>
+                <p class="mt-1 text-xs text-sky-200/90">
+                    This page polls real telemetry and gait events from the database every 2 seconds. No data is simulated.
+                </p>
+            </div>
 
-                            <p class="mt-1 text-sm text-gray-500">
-                                Random demonstration only. Not clinically validated.
-                            </p>
-
-                            <p
-                                v-if="fogDetected && fogEpisodeStartedAt"
-                                class="mt-2 text-sm font-semibold text-red-700"
-                            >
-                                Current episode:
-                                {{ formatDuration(Date.now() - fogEpisodeStartedAt) }}
-                            </p>
-                        </div>
-
-                        <span
-                            class="rounded-full px-4 py-2 text-sm font-semibold"
-                            :class="fogDetected
-                                ? 'bg-red-100 text-red-700'
-                                : 'bg-green-100 text-green-700'"
-                        >
-                            {{ fogDetected ? 'Attention' : 'Normal' }}
-                        </span>
-                    </div>
-
-                    <div class="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
-                        <div class="rounded-lg bg-white p-4 shadow-sm">
-                            <p class="text-sm text-gray-500">
-                                Average FOG Duration
-                            </p>
-                            <p class="mt-2 text-2xl font-bold text-gray-900">
-                                {{ formatDuration(averageFogDuration) }}
-                            </p>
-                        </div>
-
-                        <div class="rounded-lg bg-white p-4 shadow-sm">
-                            <p class="text-sm text-gray-500">
-                                Longest FOG Episode
-                            </p>
-                            <p class="mt-2 text-2xl font-bold text-gray-900">
-                                {{ formatDuration(longestFogDuration) }}
-                            </p>
-                        </div>
-
-                        <div class="rounded-lg bg-white p-4 shadow-sm">
-                            <p class="text-sm text-gray-500">
-                                Recorded FOG Episodes
-                            </p>
-                            <p class="mt-2 text-2xl font-bold text-gray-900">
-                                {{ fogEvents.length }}
-                            </p>
-                        </div>
-                    </div>
-
-                    <p class="mt-3 text-xs text-gray-500">
-                        FOG durations are measured from simulated episode start
-                        until the simulated detection ends.
+            <!-- Status Cards -->
+            <div class="grid grid-cols-1 gap-5 sm:grid-cols-3">
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Connection</p>
+                    <p class="mt-2 text-lg font-bold" :class="connectionClass">{{ connectionStatus }}</p>
+                    <p class="mt-1 text-[11px]" :class="isDark ? 'text-sky-200/60' : 'text-slate-500'">
+                        Last update: {{ formatDateTime(lastPollAt) }}
                     </p>
                 </div>
 
-                <div class="mb-6 rounded-xl border border-red-200 bg-white p-6 shadow-sm">
-                    <div class="flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                            <h2 class="text-lg font-bold text-gray-900">
-                                Fall Detection (Prototype)
-                            </h2>
-
-                            <p class="mt-1 text-sm text-gray-500">
-                                Test the suspected-fall event and critical alert workflow.
-                            </p>
-                        </div>
-
-                        <span
-                            class="rounded-full px-3 py-1 text-xs font-semibold"
-                            :class="fallTestRunning
-                                ? 'bg-amber-100 text-amber-800'
-                                : suspectedFallCount > 0
-                                    ? 'bg-red-100 text-red-700'
-                                    : 'bg-green-100 text-green-700'"
-                        >
-                            {{ fallTestRunning
-                                ? 'Testing'
-                                : suspectedFallCount > 0
-                                    ? 'Fall event recorded'
-                                    : 'Ready' }}
-                        </span>
-                    </div>
-
-                    <div class="mt-5 rounded-lg bg-gray-50 p-4">
-                        <p class="text-sm font-semibold text-gray-700">
-                            Simulation status
-                        </p>
-
-                        <p class="mt-2 text-lg font-bold text-gray-900">
-                            {{ fallStage }}
-                        </p>
-
-                        <p class="mt-1 text-sm text-gray-600">
-                            {{ fallStatus }}
-                        </p>
-                    </div>
-
-                    <div class="mt-5 flex flex-wrap items-center gap-3">
-                        <button
-                            type="button"
-                            @click="simulateFall"
-                            :disabled="fallTestRunning || !!session.ended_at"
-                            class="rounded-lg bg-red-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                            {{ fallTestRunning
-                                ? 'Simulating Fall...'
-                                : 'Simulate Fall' }}
-                        </button>
-
-                        <span class="text-sm text-gray-500">
-                            Suspected fall events: {{ suspectedFallCount }}
-                        </span>
-                    </div>
-
-                    <p class="mt-4 text-xs text-gray-500">
-                        Demonstration only. This controlled simulation does not
-                        represent a real fall or clinically validated detection.
-                        Real sensor-based detection requires hardware calibration
-                        and testing.
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Session Status</p>
+                    <p class="mt-2 text-lg font-bold" :class="sessionEndedAt ? 'text-slate-400' : 'text-emerald-400'">
+                        {{ sessionEndedAt ? 'Completed' : 'Active' }}
                     </p>
+                    <p class="mt-1 text-[11px]" :class="isDark ? 'text-sky-200/60' : 'text-slate-500'">
+                        Latest reading: {{ lastTelemetryText }}
+                    </p>
+                </div>
 
-                    <p
-                        v-if="session.ended_at"
-                        class="mt-2 text-xs text-amber-700"
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Steps Recorded</p>
+                    <p class="mt-2 text-3xl font-extrabold" :class="isDark ? 'text-sky-300' : 'text-[#0D47A1]'">
+                        {{ normalizedEvents.filter(e => e.type === 'step').length }}
+                    </p>
+                </div>
+            </div>
+
+            <!-- Polling Error -->
+            <div v-if="pollingError" class="rounded-xl border border-red-400/40 bg-red-500/15 px-4 py-3 text-sm text-red-300">
+                {{ pollingError }}
+            </div>
+
+            <!-- Connected Devices -->
+            <div v-if="deviceList.length" :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                <h3 :class="['text-base font-bold mb-3', isDark ? 'text-white' : 'text-[#0D47A1]']">Connected Devices</h3>
+                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div
+                        v-for="d in deviceList"
+                        :key="d.id"
+                        :class="['rounded-xl border p-4 flex items-center justify-between', isDark ? 'bg-[#0A2540]/70 border-[#1B4F8A]' : 'bg-sky-50 border-sky-200']"
                     >
-                        This session is completed. Start a new session to run another test.
-                    </p>
-                </div>
-
-                <div class="mb-6 rounded-xl bg-white p-6 shadow-sm">
-                    <div class="flex flex-wrap items-center justify-between gap-3">
                         <div>
-                            <h2 class="text-lg font-bold text-gray-900">
-                                Automatic Gait Event Detection
-                            </h2>
-
-                            <p class="mt-1 text-sm text-gray-500">
-                                Events detected using a simulated walking cycle.
+                            <p class="text-sm font-bold" :class="isDark ? 'text-white' : 'text-[#0D47A1]'">
+                                {{ d.serial }} <span class="text-xs font-normal opacity-70">({{ d.side }})</span>
+                            </p>
+                            <p class="text-xs mt-0.5" :class="isDark ? 'text-sky-200/70' : 'text-slate-500'">
+                                Last seen: {{ formatDateTime(d.last_seen_at) }}
                             </p>
                         </div>
-
-                        <span class="rounded-full bg-green-100 px-3 py-1 text-xs font-semibold text-green-700">
-                            Monitoring
+                        <span
+                            class="rounded-full px-2.5 py-1 text-xs font-bold border"
+                            :class="d.online
+                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+                                : 'bg-amber-500/20 text-amber-300 border-amber-400/40'"
+                        >
+                            {{ d.online ? 'Online' : 'Offline' }}
                         </span>
                     </div>
+                </div>
+            </div>
 
-                    <p class="mt-4 text-sm text-gray-600">
-                        {{ eventSaveStatus }}
-                    </p>
+            <!-- No telemetry yet -->
+            <div v-if="!telemetry" :class="['rounded-2xl border border-dashed p-10 text-center', isDark ? 'border-[#1B4F8A] bg-[#0A2540]/60' : 'border-sky-300 bg-sky-50']">
+                <p class="text-sm font-bold" :class="isDark ? 'text-sky-200' : 'text-[#0D47A1]'">Waiting for device telemetry</p>
+                <p class="mt-1 text-xs" :class="isDark ? 'text-sky-200/70' : 'text-slate-500'">
+                    The page refreshes every 2 seconds. Send a telemetry payload from the ESP32 or tinker to see live data appear.
+                </p>
+            </div>
 
-                    <div class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-                        <div class="rounded-lg bg-gray-50 p-3">
-                            <p class="text-xs text-gray-500">Heel Strikes</p>
-                            <p class="mt-1 text-xl font-bold text-gray-900">
-                                {{ detectedEvents.filter(e => e.type === 'heel_strike').length }}
-                            </p>
+            <!-- Foot Pressure Distribution -->
+            <div v-if="telemetry" :class="['rounded-2xl border p-6 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                <h3 :class="['text-lg font-bold mb-5', isDark ? 'text-white' : 'text-[#0D47A1]']">Foot Pressure Distribution</h3>
+                <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
+                    <div v-for="sensor in pressureSensors" :key="sensor.name">
+                        <div class="mb-2 flex justify-between">
+                            <span class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-200' : 'text-slate-600'">{{ sensor.name }}</span>
+                            <span class="text-sm font-bold text-sky-400">{{ sensor.value }}%</span>
                         </div>
-
-                        <div class="rounded-lg bg-gray-50 p-3">
-                            <p class="text-xs text-gray-500">Toe-Offs</p>
-                            <p class="mt-1 text-xl font-bold text-gray-900">
-                                {{ detectedEvents.filter(e => e.type === 'toe_off').length }}
-                            </p>
-                        </div>
-
-                        <div class="rounded-lg bg-gray-50 p-3">
-                            <p class="text-xs text-gray-500">Steps</p>
-                            <p class="mt-1 text-xl font-bold text-gray-900">
-                                {{ detectedEvents.filter(e => e.type === 'step').length }}
-                            </p>
-                        </div>
-
-                        <div class="rounded-lg bg-gray-50 p-3">
-                            <p class="text-xs text-gray-500">FOG Events</p>
-                            <p class="mt-1 text-xl font-bold text-gray-900">
-                                {{ detectedEvents.filter(e => e.type === 'fog').length }}
-                            </p>
-                        </div>
-
-                        <div class="rounded-lg bg-red-50 p-3">
-                            <p class="text-xs text-red-600">Suspected Falls</p>
-                            <p class="mt-1 text-xl font-bold text-red-700">
-                                {{ suspectedFallCount }}
-                            </p>
-                        </div>
-                    </div>
-
-                    <div class="mt-5 rounded-lg border border-gray-100 bg-gray-50 p-4">
-                        <h3 class="font-semibold text-gray-800">
-                            Stance Duration Analysis
-                        </h3>
-
-                        <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                            <div>
-                                <p class="text-sm text-gray-500">
-                                    Average Stance Duration
-                                </p>
-                                <p class="mt-1 text-xl font-bold text-gray-900">
-                                    {{ formatDuration(averageStanceDuration) }}
-                                </p>
-                            </div>
-
-                            <div>
-                                <p class="text-sm text-gray-500">
-                                    Recorded Stance Events
-                                </p>
-                                <p class="mt-1 text-xl font-bold text-gray-900">
-                                    {{ stanceEvents.length }}
-                                </p>
-                            </div>
-                        </div>
-
-                        <p class="mt-3 text-xs text-gray-500">
-                            Stance duration is currently a fixed simulated value,
-                            not a measurement from physical pressure sensors.
-                        </p>
-                    </div>
-
-                    <div class="mt-6">
-                        <h3 class="mb-3 font-semibold text-gray-800">
-                            Recent Detected Events
-                        </h3>
-
-                        <div v-if="detectedEvents.length" class="space-y-2">
+                        <div :class="['h-3 overflow-hidden rounded-full', isDark ? 'bg-[#0A2540]' : 'bg-sky-100']">
                             <div
-                                v-for="(event, index) in detectedEvents"
-                                :key="event.id ?? index"
-                                class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-100 p-3"
-                            >
-                                <div>
-                                    <p
-                                        class="font-medium"
-                                        :class="event.type === 'suspected_fall'
-                                            ? 'text-red-700'
-                                            : 'text-gray-800'"
-                                    >
-                                        {{ event.type.replaceAll('_', ' ').toUpperCase() }}
-                                    </p>
-
-                                    <p class="text-xs text-gray-500">
-                                        {{ event.time }}
-                                    </p>
-
-                                    <p
-                                        v-if="event.duration_ms !== null && event.duration_ms !== undefined"
-                                        class="mt-1 text-xs font-semibold text-blue-700"
-                                    >
-                                        {{ event.type === 'fog'
-                                            ? 'FOG episode duration'
-                                            : event.type === 'toe_off'
-                                                ? 'Stance duration'
-                                                : 'Event duration' }}:
-                                        {{ event.duration_ms }} ms
-                                        ({{ (event.duration_ms / 1000).toFixed(2) }} s)
-                                    </p>
-                                </div>
-
-                                <span
-                                    class="text-xs font-semibold"
-                                    :class="event.type === 'suspected_fall'
-                                        ? 'text-red-700'
-                                        : 'text-green-700'"
-                                >
-                                    {{ event.saved ? 'Saved to database' : 'Pending' }}
-                                </span>
-                            </div>
+                                class="h-full rounded-full bg-gradient-to-r from-[#0D47A1] via-[#1B9AF7] to-[#38BDF8] transition-all duration-300"
+                                :style="{ width: Math.min(100, sensor.value) + '%' }"
+                            ></div>
                         </div>
+                    </div>
+                </div>
+            </div>
 
-                        <p v-else class="text-sm text-gray-500">
-                            Waiting for the first gait event...
+            <!-- Vitals -->
+            <div v-if="telemetry" class="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Heart Rate</p>
+                    <p class="mt-2 text-3xl font-extrabold" :class="isDark ? 'text-sky-300' : 'text-[#0D47A1]'">
+                        {{ readings.heartRate ?? '-' }} <span class="text-sm font-normal">BPM</span>
+                    </p>
+                </div>
+
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Foot Temperature</p>
+                    <p class="mt-2 text-lg font-bold" :class="isDark ? 'text-sky-100' : 'text-[#0D47A1]'">
+                        L: {{ readings.tempLeft ?? '-' }}°C · R: {{ readings.tempRight ?? '-' }}°C
+                    </p>
+                    <p class="mt-1 text-xs font-bold text-amber-400">
+                        Δ {{ readings.tempDiff !== null ? readings.tempDiff + '°C' : '-' }}
+                    </p>
+                </div>
+
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Acceleration Z</p>
+                    <p class="mt-2 text-3xl font-extrabold" :class="isDark ? 'text-sky-300' : 'text-[#0D47A1]'">{{ readings.az }}</p>
+                </div>
+
+                <div :class="['rounded-2xl border p-5 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                    <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Gyroscope Z</p>
+                    <p class="mt-2 text-3xl font-extrabold" :class="isDark ? 'text-sky-300' : 'text-[#0D47A1]'">{{ readings.gz }}</p>
+                </div>
+            </div>
+
+            <!-- FOG Monitoring -->
+            <div
+                :class="[
+                    'rounded-2xl border p-6 shadow-lg',
+                    fogDetected
+                        ? 'border-red-400/50 bg-red-500/15'
+                        : (isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300')
+                ]"
+            >
+                <h3 :class="['text-lg font-bold', isDark ? 'text-white' : 'text-[#0D47A1]']">Freezing of Gait (FOG) Monitoring</h3>
+
+                <div class="mt-4 flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                        <p class="text-2xl font-bold" :class="fogDetected ? 'text-red-400' : 'text-emerald-400'">
+                            {{ fogDetected ? 'Possible FOG Event' : 'No FOG Event Detected' }}
+                        </p>
+                        <p class="mt-1 text-xs" :class="isDark ? 'text-sky-200/70' : 'text-slate-500'">
+                            Detection aid only. Not a medical diagnosis.
+                        </p>
+                    </div>
+
+                    <span
+                        class="rounded-full px-4 py-1.5 text-xs font-bold border"
+                        :class="fogDetected
+                            ? 'bg-red-500/20 text-red-300 border-red-400/40'
+                            : 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'"
+                    >
+                        {{ fogDetected ? 'Attention' : 'Normal' }}
+                    </span>
+                </div>
+
+                <div class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div :class="['rounded-xl border p-4', isDark ? 'bg-[#0A2540]/70 border-[#1B4F8A]' : 'bg-sky-50 border-sky-200']">
+                        <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Average FOG Duration</p>
+                        <p class="mt-2 text-2xl font-bold" :class="isDark ? 'text-white' : 'text-[#0D47A1]'">{{ formatDuration(averageFogDuration) }}</p>
+                    </div>
+                    <div :class="['rounded-xl border p-4', isDark ? 'bg-[#0A2540]/70 border-[#1B4F8A]' : 'bg-sky-50 border-sky-200']">
+                        <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Longest FOG Episode</p>
+                        <p class="mt-2 text-2xl font-bold" :class="isDark ? 'text-white' : 'text-[#0D47A1]'">{{ formatDuration(longestFogDuration) }}</p>
+                    </div>
+                    <div :class="['rounded-xl border p-4', isDark ? 'bg-[#0A2540]/70 border-[#1B4F8A]' : 'bg-sky-50 border-sky-200']">
+                        <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Recorded FOG Episodes</p>
+                        <p class="mt-2 text-2xl font-bold" :class="isDark ? 'text-white' : 'text-[#0D47A1]'">{{ fogEvents.length }}</p>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Gait Events Summary -->
+            <div :class="['rounded-2xl border p-6 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                        <h3 :class="['text-lg font-bold', isDark ? 'text-white' : 'text-[#0D47A1]']">Gait Event Summary</h3>
+                        <p class="mt-0.5 text-xs" :class="isDark ? 'text-sky-200/70' : 'text-slate-500'">
+                            Counts and durations from the last 20 events received from the shoe.
                         </p>
                     </div>
                 </div>
 
-                <div class="rounded-xl bg-white p-6 shadow-sm">
-                    <div class="flex items-center justify-between">
-                        <h2 class="text-lg font-bold text-gray-900">
-                            Device Battery
-                        </h2>
-
-                        <span class="font-bold text-green-700">
-                            {{ readings.battery.toFixed(0) }}%
-                        </span>
+                <div class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                    <div :class="['rounded-xl border p-3', isDark ? 'bg-[#0A2540]/70 border-[#1B4F8A]' : 'bg-sky-50 border-sky-200']">
+                        <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Heel Strikes</p>
+                        <p class="mt-1 text-2xl font-extrabold" :class="isDark ? 'text-white' : 'text-[#0D47A1]'">{{ normalizedEvents.filter(e => e.type === 'heel_strike').length }}</p>
                     </div>
-
-                    <div class="mt-4 h-3 overflow-hidden rounded-full bg-gray-100">
-                        <div
-                            class="h-full rounded-full bg-green-600 transition-all"
-                            :style="{ width: readings.battery + '%' }"
-                        ></div>
+                    <div :class="['rounded-xl border p-3', isDark ? 'bg-[#0A2540]/70 border-[#1B4F8A]' : 'bg-sky-50 border-sky-200']">
+                        <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Toe-Offs</p>
+                        <p class="mt-1 text-2xl font-extrabold" :class="isDark ? 'text-white' : 'text-[#0D47A1]'">{{ normalizedEvents.filter(e => e.type === 'toe_off').length }}</p>
+                    </div>
+                    <div :class="['rounded-xl border p-3', isDark ? 'bg-[#0A2540]/70 border-[#1B4F8A]' : 'bg-sky-50 border-sky-200']">
+                        <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">Steps</p>
+                        <p class="mt-1 text-2xl font-extrabold" :class="isDark ? 'text-white' : 'text-[#0D47A1]'">{{ normalizedEvents.filter(e => e.type === 'step').length }}</p>
+                    </div>
+                    <div :class="['rounded-xl border p-3', isDark ? 'bg-[#0A2540]/70 border-[#1B4F8A]' : 'bg-sky-50 border-sky-200']">
+                        <p class="text-xs font-semibold uppercase tracking-wider" :class="isDark ? 'text-sky-300/70' : 'text-slate-500'">FOG Events</p>
+                        <p class="mt-1 text-2xl font-extrabold" :class="isDark ? 'text-white' : 'text-[#0D47A1]'">{{ normalizedEvents.filter(e => e.type === 'fog').length }}</p>
+                    </div>
+                    <div class="rounded-xl border border-red-400/40 bg-red-500/15 p-3">
+                        <p class="text-xs font-semibold uppercase tracking-wider text-red-300">Suspected Falls</p>
+                        <p class="mt-1 text-2xl font-extrabold text-red-400">{{ suspectedFallCount }}</p>
                     </div>
                 </div>
 
+                <!-- Recent Events List -->
+                <div class="mt-6">
+                    <h4 :class="['font-bold text-sm mb-3', isDark ? 'text-sky-200' : 'text-[#0D47A1]']">Recent Events</h4>
+                    <div v-if="normalizedEvents.length" class="space-y-2">
+                        <div
+                            v-for="(event, index) in normalizedEvents"
+                            :key="event.id ?? index"
+                            :class="[
+                                'flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3',
+                                isDark ? 'bg-[#0A2540]/70 border-[#1B4F8A]' : 'bg-sky-50 border-sky-200'
+                            ]"
+                        >
+                            <div>
+                                <p class="font-bold text-xs" :class="event.type === 'suspected_fall' ? 'text-red-400' : (isDark ? 'text-sky-200' : 'text-[#0D47A1]')">
+                                    {{ event.type.replaceAll('_', ' ').toUpperCase() }}
+                                </p>
+                                <p class="text-[11px]" :class="isDark ? 'text-sky-200/70' : 'text-slate-500'">{{ event.time }}</p>
+                                <p v-if="event.duration_ms !== null && event.duration_ms !== undefined" class="mt-1 text-xs font-semibold text-sky-400">
+                                    {{ event.type === 'fog' ? 'FOG episode duration' : event.type === 'toe_off' ? 'Stance duration' : 'Event duration' }}:
+                                    {{ event.duration_ms }} ms ({{ (event.duration_ms / 1000).toFixed(2) }} s)
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                    <p v-else class="text-sm" :class="isDark ? 'text-sky-200/60' : 'text-slate-500'">
+                        Waiting for the first gait event...
+                    </p>
+                </div>
+            </div>
+
+            <!-- Battery -->
+            <div :class="['rounded-2xl border p-6 shadow-lg', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                <div class="flex items-center justify-between mb-3">
+                    <h3 :class="['text-lg font-bold', isDark ? 'text-white' : 'text-[#0D47A1]']">Device Battery</h3>
+                    <span class="font-extrabold text-emerald-400">{{ Math.round(batteryDisplay) }}%</span>
+                </div>
+                <div :class="['h-3 overflow-hidden rounded-full', isDark ? 'bg-[#0A2540]' : 'bg-sky-100']">
+                    <div
+                        class="h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-400 transition-all"
+                        :style="{ width: Math.min(100, batteryDisplay) + '%' }"
+                    ></div>
+                </div>
             </div>
         </div>
     </AuthenticatedLayout>

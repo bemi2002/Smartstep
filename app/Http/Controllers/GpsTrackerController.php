@@ -2,9 +2,11 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\Patient;
 use App\Models\Device;
 use App\Models\GaitSession;
+use App\Models\Patient;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Inertia\Inertia;
 
 class GpsTrackerController extends Controller
@@ -30,28 +32,38 @@ class GpsTrackerController extends Controller
                     'serial' => $device->serial,
                     'side' => $device->side,
                     'patient_id' => $device->patient_id,
+                    'last_seen_at' => $device->last_seen_at,
                 ];
             });
 
-        // Find all unfinished GPS journeys.
+        // Active GPS tracking sessions with their real points
         $activeSessions = GaitSession::with([
+            'patient:id,name,code',
             'gpsPoints' => function ($query) {
                 $query->orderBy('recorded_at');
             },
         ])
             ->where('type', 'gps_tracking')
             ->whereNull('ended_at')
+            ->latest('started_at')
             ->get()
             ->map(function ($session) {
+                $lastPoint = $session->gpsPoints->last();
+
                 return [
                     'id' => $session->id,
                     'patient_id' => $session->patient_id,
+                    'patient_name' => $session->patient?->name,
+                    'patient_code' => $session->patient?->code,
                     'started_at' => $session->started_at,
+                    'last_gps_at' => $lastPoint?->recorded_at,
                     'gps_points' => $session->gpsPoints->map(function ($point) {
                         return [
-                            'lat' => $point->lat,
-                            'lng' => $point->lng,
+                            'lat' => (float) $point->lat,
+                            'lng' => (float) $point->lng,
                             'speed' => $point->speed_mps ?? 0,
+                            'hdop' => $point->hdop,
+                            'recorded_at' => $point->recorded_at,
                             'time' => $point->recorded_at?->format('H:i:s'),
                         ];
                     })->values(),
@@ -59,24 +71,70 @@ class GpsTrackerController extends Controller
             })
             ->values();
 
-        // Demonstration coordinates around Addis Ababa.
-        $route = [
-            ['lat' => 9.0192, 'lng' => 38.7525, 'speed' => 0.8, 'time' => '05:00:00'],
-            ['lat' => 9.0200, 'lng' => 38.7532, 'speed' => 1.2, 'time' => '05:00:10'],
-            ['lat' => 9.0208, 'lng' => 38.7541, 'speed' => 1.5, 'time' => '05:00:20'],
-            ['lat' => 9.0216, 'lng' => 38.7550, 'speed' => 1.3, 'time' => '05:00:30'],
-            ['lat' => 9.0224, 'lng' => 38.7558, 'speed' => 1.6, 'time' => '05:00:40'],
-        ];
-
         return Inertia::render('GpsTracker/Index', [
             'patients' => $patients,
             'devices' => $devices,
-            'routePoints' => $route,
             'activeSessions' => $activeSessions,
             'tracking' => $activeSessions->isNotEmpty(),
-            'deviceName' => 'BioStep Smart Shoe',
-            'battery' => 92,
-            'accuracy' => 4.5,
+        ]);
+    }
+
+    /**
+     * Polling endpoint for real-time GPS points.
+     * GET /gps-tracker/latest?session_id=...
+     */
+    public function latest(Request $request): JsonResponse
+    {
+        $sessionId = $request->integer('session_id');
+
+        $query = GaitSession::with([
+            'patient:id,name,code',
+            'gpsPoints' => function ($q) {
+                $q->orderBy('recorded_at');
+            },
+        ])
+            ->where('type', 'gps_tracking')
+            ->whereNull('ended_at');
+
+        if ($sessionId) {
+            $query->where('id', $sessionId);
+        } else {
+            $query->latest('started_at');
+        }
+
+        $session = $query->first();
+
+        if (!$session) {
+            return response()->json([
+                'active' => false,
+                'session' => null,
+                'last_gps_at' => null,
+                'points' => [],
+            ]);
+        }
+
+        $lastPoint = $session->gpsPoints->last();
+
+        return response()->json([
+            'active' => true,
+            'session' => [
+                'id' => $session->id,
+                'patient_id' => $session->patient_id,
+                'patient_name' => $session->patient?->name,
+                'patient_code' => $session->patient?->code,
+                'started_at' => $session->started_at,
+            ],
+            'last_gps_at' => $lastPoint?->recorded_at,
+            'points' => $session->gpsPoints->map(function ($p) {
+                return [
+                    'lat' => (float) $p->lat,
+                    'lng' => (float) $p->lng,
+                    'speed' => $p->speed_mps ?? 0,
+                    'hdop' => $p->hdop,
+                    'recorded_at' => $p->recorded_at,
+                    'time' => $p->recorded_at?->format('H:i:s'),
+                ];
+            })->values(),
         ]);
     }
 }

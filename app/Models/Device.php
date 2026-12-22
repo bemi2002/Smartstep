@@ -4,66 +4,78 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\Relations\HasMany;
-use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Facades\Hash;
 
 class Device extends Model
 {
     use HasFactory;
 
     protected $fillable = [
-        'patient_id',
         'serial',
         'side',
         'firmware_version',
-        'token_hash',
         'battery_pct',
         'last_seen_at',
-    ];
-
-    protected $hidden = [
+        'patient_id',
         'token_hash',
     ];
 
     protected function casts(): array
     {
         return [
-            'battery_pct' => 'integer',
             'last_seen_at' => 'datetime',
         ];
     }
 
-    public static function hashToken(string $plainToken): string
-    {
-        return hash('sha256', $plainToken);
-    }
-
-    public function verifyToken(string $plainToken): bool
-    {
-        if ($plainToken === '' || empty($this->token_hash)) {
-            return false;
-        }
-
-        return hash_equals((string) $this->token_hash, self::hashToken($plainToken));
-    }
-
-    public function revokeToken(): void
-    {
-        $this->forceFill(['token_hash' => null])->save();
-    }
-
-    public function patient(): BelongsTo
+    public function patient()
     {
         return $this->belongsTo(Patient::class);
     }
 
-    public function leftGaitSessions(): HasMany
+    /**
+     * Hash a plain device token for storage (bcrypt).
+     */
+    public static function hashToken(string $plainToken): string
     {
-        return $this->hasMany(GaitSession::class, 'left_device_id');
+        return Hash::make($plainToken);
     }
 
-    public function rightGaitSessions(): HasMany
+    /**
+     * Verify a plain token against this device's stored hash.
+     */
+    public function verifyToken(string $plainToken): bool
     {
-        return $this->hasMany(GaitSession::class, 'right_device_id');
+        return !empty($this->token_hash) && Hash::check($plainToken, $this->token_hash);
+    }
+
+    /**
+     * Find a Device by a plain Bearer token (since bcrypt hashes can't be queried directly).
+     */
+    public static function findByPlainToken(string $plainToken): ?self
+    {
+        return static::query()
+            ->whereNotNull('token_hash')
+            ->get()
+            ->first(function (Device $device) use ($plainToken) {
+                return Hash::check($plainToken, $device->token_hash);
+            });
+    }
+
+    /**
+     * Mark this device as recently seen (heartbeat / telemetry / event / gps).
+     */
+    public function markSeen(?int $batteryPct = null, ?string $firmwareVersion = null): void
+    {
+        $updates = ['last_seen_at' => now()];
+
+        if ($batteryPct !== null) {
+            $updates['battery_pct'] = max(0, min(100, $batteryPct));
+        }
+
+        if ($firmwareVersion !== null) {
+            $updates['firmware_version'] = $firmwareVersion;
+        }
+
+        $this->update($updates);
     }
 }

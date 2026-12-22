@@ -1,9 +1,4 @@
 <script setup>
-import GuestLayout from '@/Layouts/GuestLayout.vue';
-import InputError from '@/Components/InputError.vue';
-import InputLabel from '@/Components/InputLabel.vue';
-import PrimaryButton from '@/Components/PrimaryButton.vue';
-import TextInput from '@/Components/TextInput.vue';
 import { Head, useForm } from '@inertiajs/vue3';
 
 const form = useForm({
@@ -18,38 +13,127 @@ const submit = () => {
 </script>
 
 <template>
-    <GuestLayout>
-        <Head title="Confirm Password" />
+    <Head title="Confirm Password | Smart Step" />
 
-        <div class="mb-4 text-sm text-gray-600">
-            This is a secure area of the application. Please confirm your
-            password before continuing.
-        </div>
+    <div
+        style="
+            min-height: 100vh;
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 32px;
+            box-sizing: border-box;
+            font-family: Inter, system-ui, -apple-system, sans-serif;
+            background-color: #05070A;
+            background-image:
+                linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+                linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+            background-size: 40px 40px;
+            color: #F3F4F6;
+            position: relative;
+            overflow: hidden;
+        "
+    >
+        <!-- Ambient Blue Glow Orbs -->
+        <div style="position: absolute; top: -10%; left: -10%; width: 450px; height: 450px; background-color: rgba(37, 99, 235, 0.2); border-radius: 9999px; filter: blur(130px); pointer-events: none;"></div>
+        <div style="position: absolute; bottom: -10%; right: -10%; width: 450px; height: 450px; background-color: rgba(6, 182, 212, 0.14); border-radius: 9999px; filter: blur(130px); pointer-events: none;"></div>
 
-        <form @submit.prevent="submit">
-            <div>
-                <InputLabel for="password" value="Password" />
-                <TextInput
-                    id="password"
-                    type="password"
-                    class="mt-1 block w-full"
-                    v-model="form.password"
-                    required
-                    autocomplete="current-password"
-                    autofocus
+        <!-- Split Container -->
+        <div
+            style="
+                width: 100%;
+                max-width: 1020px;
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+                align-items: center;
+                gap: 40px;
+                position: relative;
+                z-index: 10;
+            "
+        >
+            <!-- LEFT: Big Smart Shoe Image -->
+            <div style="display: flex; align-items: center; justify-content: center; padding: 24px;">
+                <img
+                    src="/Smartshoe1.png"
+                    alt="Smart Step Shoe"
+                    style="
+                        width: 100%;
+                        max-width: 420px;
+                        height: auto;
+                        object-fit: contain;
+                        filter: drop-shadow(0 0 35px rgba(59, 130, 246, 0.55));
+                    "
                 />
-                <InputError class="mt-2" :message="form.errors.password" />
             </div>
 
-            <div class="mt-4 flex justify-end">
-                <PrimaryButton
-                    class="ms-4"
-                    :class="{ 'opacity-25': form.processing }"
-                    :disabled="form.processing"
-                >
-                    Confirm
-                </PrimaryButton>
+            <!-- RIGHT: Dark Blue Form Box -->
+            <div
+                style="
+                    width: 100%;
+                    max-width: 440px;
+                    margin: 0 auto;
+                    border-radius: 24px;
+                    padding: 40px;
+                    box-sizing: border-box;
+                    background-color: #132347;
+                    border: 1px solid #244080;
+                    box-shadow: 0 25px 60px -12px rgba(0, 0, 0, 0.85), 0 0 30px -5px rgba(37, 99, 235, 0.25);
+                "
+            >
+                <div style="margin-bottom: 24px; text-align: center;">
+                    <h2 style="font-size: 24px; font-weight: 700; color: #ffffff; margin: 0 0 6px 0;">
+                        Confirm Password
+                    </h2>
+                    <p style="font-size: 13px; color: #93C5FD; margin: 0;">
+                        This is a secure area. Please confirm your password before continuing.
+                    </p>
+                </div>
+
+                <form @submit.prevent="submit" style="display: flex; flex-direction: column; gap: 18px;">
+                    <div>
+                        <label for="password" style="display: block; font-size: 11px; font-weight: 600; color: #BFDBFE; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px;">
+                            Password
+                        </label>
+                        <input
+                            id="password"
+                            type="password"
+                            v-model="form.password"
+                            required
+                            autocomplete="current-password"
+                            autofocus
+                            placeholder="••••••••••••"
+                            style="width: 100%; padding: 13px 14px; border-radius: 12px; background-color: #0B1630; border: 1px solid #2B478B; color: #ffffff; font-size: 14px; outline: none; box-sizing: border-box;"
+                            @focus="$event.target.style.borderColor = '#60A5FA'"
+                            @blur="$event.target.style.borderColor = '#2B478B'"
+                        />
+                        <p v-if="form.errors.password" style="margin-top: 6px; font-size: 12px; color: #F87171;">
+                            {{ form.errors.password }}
+                        </p>
+                    </div>
+
+                    <button
+                        type="submit"
+                        :disabled="form.processing"
+                        :style="{
+                            width: '100%',
+                            padding: '14px',
+                            borderRadius: '12px',
+                            border: 'none',
+                            background: 'linear-gradient(90deg, #2563EB 0%, #3B82F6 100%)',
+                            color: '#ffffff',
+                            fontWeight: '600',
+                            fontSize: '14px',
+                            cursor: form.processing ? 'not-allowed' : 'pointer',
+                            opacity: form.processing ? 0.6 : 1,
+                            boxShadow: '0 10px 25px -5px rgba(37, 99, 235, 0.55)',
+                            marginTop: '4px',
+                        }"
+                    >
+                        {{ form.processing ? 'Confirming...' : 'CONFIRM' }}
+                    </button>
+                </form>
             </div>
-        </form>
-    </GuestLayout>
+        </div>
+    </div>
 </template>

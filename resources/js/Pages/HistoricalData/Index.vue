@@ -1,163 +1,265 @@
-
 <script setup>
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout.vue';
 import { Head, Link } from '@inertiajs/vue3';
+import { computed, ref, onMounted, onUnmounted } from 'vue';
 
-defineProps({
-    sessions: {
-        type: Object,
-        required: true,
-    },
+const props = defineProps({
+    sessions: { type: Object, required: true },
 });
+
+const getInitialTheme = () => {
+    if (typeof window === 'undefined') return 'dark';
+    return localStorage.getItem('smartstep_theme') === 'light' ? 'light' : 'dark';
+};
+const theme = ref(getInitialTheme());
+const syncTheme = () => { theme.value = getInitialTheme(); };
+
+onMounted(() => {
+    syncTheme();
+    window.addEventListener('smartstep-theme-changed', syncTheme);
+});
+onUnmounted(() => {
+    window.removeEventListener('smartstep-theme-changed', syncTheme);
+});
+const isDark = computed(() => theme.value === 'dark');
 
 const formatDate = (date) => {
     if (!date) return 'Not available';
-
     return new Date(date).toLocaleString();
 };
+
+const pageLabel = (label) =>
+    label.replace('&laquo;', '<<').replace('&raquo;', '>>').replace(/<[^>]*>/g, '').trim();
+
+// Pagination info
+const totalSessions = computed(() => props.sessions.total ?? props.sessions.data?.length ?? 0);
+const fromItem = computed(() => props.sessions.from ?? 1);
+const toItem = computed(() => props.sessions.to ?? props.sessions.data?.length ?? 0);
+
+// Prev / Next links from Laravel paginator
+const prevLink = computed(() => {
+    const links = props.sessions.links ?? [];
+    const idx = links.findIndex(l => l.label?.includes('Previous') || l.label?.includes('&laquo;'));
+    return idx >= 0 ? links[idx] : null;
+});
+const nextLink = computed(() => {
+    const links = props.sessions.links ?? [];
+    const idx = links.findIndex(l => l.label?.includes('Next') || l.label?.includes('&raquo;'));
+    return idx >= 0 ? links[idx] : null;
+});
+const numberedLinks = computed(() =>
+    (props.sessions.links ?? []).filter(
+        l => !l.label?.includes('Previous') &&
+             !l.label?.includes('Next') &&
+             !l.label?.includes('&laquo;') &&
+             !l.label?.includes('&raquo;')
+    )
+);
 </script>
 
 <template>
     <Head title="Historical Gait Data" />
 
     <AuthenticatedLayout>
-        <template #header>
-            <div>
-                <h2 class="text-xl font-semibold text-gray-800">
-                    Historical Gait Data
-                </h2>
-                <p class="text-sm text-gray-500 mt-1">
-                    Review previously recorded SMARTSTEP gait sessions.
-                </p>
-            </div>
-        </template>
-
-        <div class="py-8">
-            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-
-                <!-- Summary -->
-                <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6 mb-6">
-                    <h3 class="text-lg font-semibold text-gray-800">
-                        Session History
-                    </h3>
-
-                    <p class="text-sm text-gray-500 mt-1">
-                        Browse saved sensor readings and gait activity.
+        <div class="mx-auto max-w-7xl space-y-6 pb-10">
+            <!-- Header Banner -->
+            <div
+                :class="[
+                    'rounded-2xl border p-6 shadow-xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4',
+                    isDark
+                        ? 'bg-gradient-to-r from-[#0A2540] via-[#0D47A1] to-[#1B9AF7] border-[#38BDF8]/40'
+                        : 'bg-gradient-to-r from-[#0D47A1] via-[#1B9AF7] to-[#38BDF8] border-white/50 text-white'
+                ]"
+            >
+                <div>
+                    <p class="text-xs font-bold uppercase tracking-widest text-sky-200">Archive</p>
+                    <h2 class="text-2xl font-bold tracking-tight text-white mt-1">Historical Gait Data</h2>
+                    <p class="mt-1 text-sm text-sky-100/90">
+                        Review previously recorded Smart Step gait sessions.
                     </p>
                 </div>
 
-                <!-- Sessions Table -->
-                <div class="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-                    <div class="overflow-x-auto">
-                        <table class="min-w-full divide-y divide-gray-200">
-                            <thead class="bg-gray-50">
-                                <tr>
-                                    <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase">
-                                        Session
-                                    </th>
-                                    <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase">
-                                        Patient
-                                    </th>
-                                    <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase">
-                                        Started At
-                                    </th>
-                                    <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase">
-                                        Status
-                                    </th>
-                                    <th class="px-6 py-4 text-left text-xs font-semibold text-gray-600 uppercase">
-                                        Readings
-                                    </th>
-                                    <th class="px-6 py-4 text-right text-xs font-semibold text-gray-600 uppercase">
-                                        Action
-                                    </th>
-                                </tr>
-                            </thead>
+                <div :class="['rounded-xl border px-4 py-2 backdrop-blur-md', isDark ? 'bg-black/30 border-white/20' : 'bg-black/20 border-white/30']">
+                    <p class="text-[10px] uppercase tracking-widest text-sky-200 font-semibold">Per Page</p>
+                    <p class="text-sm font-bold text-white">20 sessions</p>
+                </div>
+            </div>
 
-                            <tbody class="divide-y divide-gray-200">
-                                <tr
-                                    v-for="session in sessions.data"
-                                    :key="session.id"
-                                    class="hover:bg-gray-50"
-                                >
-                                    <td class="px-6 py-4 font-medium text-gray-800">
-                                        #{{ session.id }}
-                                    </td>
+            <!-- Summary -->
+            <div :class="['rounded-2xl border p-6 shadow-lg flex flex-wrap items-center justify-between gap-4', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                <div>
+                    <h3 :class="['text-lg font-bold', isDark ? 'text-white' : 'text-[#0D47A1]']">Session History</h3>
+                    <p class="mt-0.5 text-sm" :class="isDark ? 'text-sky-200/75' : 'text-slate-600'">
+                        Browse saved sensor readings and gait activity.
+                    </p>
+                </div>
+                <div :class="['text-sm font-semibold', isDark ? 'text-sky-300' : 'text-[#0D47A1]']">
+                    Showing
+                    <span class="font-extrabold">{{ fromItem }}</span>–<span class="font-extrabold">{{ toItem }}</span>
+                    of <span class="font-extrabold">{{ totalSessions }}</span>
+                </div>
+            </div>
 
-                                    <td class="px-6 py-4 text-gray-700">
-                                        {{ session.patient?.name || 'Unknown patient' }}
-                                    </td>
+            <!-- Sessions Table -->
+            <div :class="['rounded-2xl border shadow-xl overflow-hidden', isDark ? 'bg-[#0D3B66] border-[#1B4F8A]' : 'bg-white border-sky-300']">
+                <div class="overflow-x-auto">
+                    <table class="min-w-full text-left text-sm">
+                        <thead :class="isDark ? 'bg-[#0A2540] text-sky-300' : 'bg-sky-50 text-[#0D47A1]'">
+                            <tr>
+                                <th class="px-6 py-3.5 text-[11px] font-bold uppercase tracking-wider">Session</th>
+                                <th class="px-6 py-3.5 text-[11px] font-bold uppercase tracking-wider">Customer</th>
+                                <th class="px-6 py-3.5 text-[11px] font-bold uppercase tracking-wider">Started At</th>
+                                <th class="px-6 py-3.5 text-[11px] font-bold uppercase tracking-wider">Status</th>
+                                <th class="px-6 py-3.5 text-[11px] font-bold uppercase tracking-wider">Readings</th>
+                                <th class="px-6 py-3.5 text-right text-[11px] font-bold uppercase tracking-wider">Action</th>
+                            </tr>
+                        </thead>
 
-                                    <td class="px-6 py-4 text-sm text-gray-600">
-                                        {{ formatDate(session.started_at) }}
-                                    </td>
+                        <tbody class="divide-y" :class="isDark ? 'divide-[#1B4F8A]/60' : 'divide-sky-100'">
+                            <tr
+                                v-for="session in sessions.data"
+                                :key="session.id"
+                                :class="isDark ? 'hover:bg-[#0D47A1]/40' : 'hover:bg-sky-50/70'"
+                            >
+                                <td class="px-6 py-4 font-bold" :class="isDark ? 'text-sky-300' : 'text-[#0D47A1]'">
+                                    #{{ session.id }}
+                                </td>
+                                <td class="px-6 py-4 font-semibold" :class="isDark ? 'text-white' : 'text-slate-900'">
+                                    {{ session.patient?.name || 'Unknown customer' }}
+                                </td>
+                                <td class="px-6 py-4" :class="isDark ? 'text-sky-100/80' : 'text-slate-600'">
+                                    {{ formatDate(session.started_at) }}
+                                </td>
+                                <td class="px-6 py-4">
+                                    <span
+                                        class="px-2.5 py-1 rounded-full text-xs font-bold border"
+                                        :class="session.ended_at
+                                            ? (isDark ? 'bg-slate-500/20 text-slate-300 border-slate-500/30' : 'bg-gray-100 text-gray-700 border-gray-200')
+                                            : (isDark ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' : 'bg-green-100 text-green-700 border-green-200')"
+                                    >
+                                        {{ session.ended_at ? 'Completed' : 'Active' }}
+                                    </span>
+                                </td>
+                                <td class="px-6 py-4 font-bold" :class="isDark ? 'text-white' : 'text-slate-800'">
+                                    {{ session.telemetry_count ?? 0 }}
+                                </td>
+                                <td class="px-6 py-4 text-right">
+                                    <Link
+                                        :href="route('historical-data.show', session.id)"
+                                        title="View Details"
+                                        :class="[
+                                            'inline-flex h-8 w-8 items-center justify-center rounded-lg border transition',
+                                            isDark
+                                                ? 'border-[#1B4F8A] bg-[#0A2540] text-sky-300 hover:border-sky-400 hover:bg-[#0D47A1]'
+                                                : 'border-sky-300 bg-sky-50 text-[#0D47A1] hover:bg-sky-100'
+                                        ]"
+                                    >
+                                        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                                            <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                                            <path stroke-linecap="round" stroke-linejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                                        </svg>
+                                    </Link>
+                                </td>
+                            </tr>
 
-                                    <td class="px-6 py-4">
-                                        <span
-                                            :class="session.ended_at
-                                                ? 'bg-gray-100 text-gray-700'
-                                                : 'bg-green-100 text-green-700'"
-                                            class="px-3 py-1 rounded-full text-xs font-medium"
-                                        >
-                                            {{ session.ended_at ? 'Completed' : 'Active' }}
-                                        </span>
-                                    </td>
+                            <tr v-if="sessions.data.length === 0">
+                                <td colspan="6" class="px-6 py-12 text-center">
+                                    <p class="font-semibold" :class="isDark ? 'text-white' : 'text-slate-800'">
+                                        No historical sessions found.
+                                    </p>
+                                    <p class="mt-1 text-sm" :class="isDark ? 'text-sky-200/70' : 'text-slate-500'">
+                                        Start a gait session to begin collecting data.
+                                    </p>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
 
-                                    <td class="px-6 py-4 text-gray-700">
-                                        {{ session.telemetry_count }}
-                                    </td>
+                <!-- Pagination (20 per page) -->
+                <div
+                    v-if="sessions.links && sessions.links.length > 3"
+                    :class="['flex flex-col items-center justify-between gap-3 border-t px-4 py-4 sm:flex-row sm:px-6', isDark ? 'border-[#1B4F8A]' : 'border-sky-200']"
+                >
+                    <p class="text-sm" :class="isDark ? 'text-sky-200/70' : 'text-slate-500'">
+                        Showing <span class="font-bold">{{ fromItem }}</span> to
+                        <span class="font-bold">{{ toItem }}</span> of
+                        <span class="font-bold">{{ totalSessions }}</span> sessions
+                    </p>
 
-                                    <td class="px-6 py-4 text-right">
-                                        <Link
-                                            :href="route('historical-data.show', session.id)"
-                                            class="text-green-700 hover:text-green-900 font-semibold text-sm"
-                                        >
-                                            View Details →
-                                        </Link>
-                                    </td>
-                                </tr>
-
-                                <tr v-if="sessions.data.length === 0">
-                                    <td colspan="6" class="px-6 py-12 text-center">
-                                        <p class="text-gray-500 font-medium">
-                                            No historical sessions found.
-                                        </p>
-                                        <p class="text-sm text-gray-400 mt-1">
-                                            Start a gait session to begin collecting data.
-                                        </p>
-                                    </td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-
-                    <!-- Pagination -->
-                    <div
-                        v-if="sessions.links && sessions.links.length > 3"
-                        class="flex flex-wrap justify-center gap-2 p-5 border-t"
-                    >
-                        <template
-                            v-for="(link, index) in sessions.links"
-                            :key="index"
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <!-- Prev -->
+                        <Link
+                            v-if="prevLink && prevLink.url"
+                            :href="prevLink.url"
+                            preserve-scroll
+                            :class="[
+                                'rounded-lg px-3 py-1.5 text-xs font-semibold transition border',
+                                isDark
+                                    ? 'border-[#1B4F8A] bg-[#0A2540] text-sky-200 hover:bg-[#0D47A1]'
+                                    : 'border-sky-300 bg-sky-50 text-[#0D47A1] hover:bg-sky-100'
+                            ]"
                         >
+                            ← Prev
+                        </Link>
+                        <span
+                            v-else
+                            :class="[
+                                'rounded-lg px-3 py-1.5 text-xs font-semibold border opacity-40',
+                                isDark ? 'border-[#1B4F8A] text-sky-300' : 'border-sky-200 text-slate-500'
+                            ]"
+                        >
+                            ← Prev
+                        </span>
+
+                        <!-- Numbered pages -->
+                        <template v-for="(link, index) in numberedLinks" :key="index">
                             <Link
                                 v-if="link.url"
                                 :href="link.url"
-                                v-html="link.label"
-                                class="px-3 py-2 text-sm rounded-lg border"
+                                preserve-scroll
+                                class="rounded-lg px-3 py-1.5 text-xs font-semibold transition"
                                 :class="link.active
-                                    ? 'bg-green-700 text-white border-green-700'
-                                    : 'bg-white text-gray-700 hover:bg-gray-50'"
-                            />
-
+                                    ? 'bg-gradient-to-r from-[#0D47A1] to-[#1B9AF7] text-white shadow'
+                                    : isDark
+                                        ? 'bg-[#0A2540] text-sky-200 hover:bg-[#0D47A1]'
+                                        : 'bg-sky-50 text-[#0D47A1] hover:bg-sky-100'"
+                            >
+                                {{ pageLabel(link.label) }}
+                            </Link>
                             <span
                                 v-else
-                                v-html="link.label"
-                                class="px-3 py-2 text-sm rounded-lg border text-gray-400"
-                            />
+                                class="rounded-lg px-3 py-1.5 text-xs opacity-40"
+                            >
+                                {{ pageLabel(link.label) }}
+                            </span>
                         </template>
+
+                        <!-- Next -->
+                        <Link
+                            v-if="nextLink && nextLink.url"
+                            :href="nextLink.url"
+                            preserve-scroll
+                            :class="[
+                                'rounded-lg px-3 py-1.5 text-xs font-semibold transition border',
+                                isDark
+                                    ? 'border-[#1B4F8A] bg-[#0A2540] text-sky-200 hover:bg-[#0D47A1]'
+                                    : 'border-sky-300 bg-sky-50 text-[#0D47A1] hover:bg-sky-100'
+                            ]"
+                        >
+                            Next →
+                        </Link>
+                        <span
+                            v-else
+                            :class="[
+                                'rounded-lg px-3 py-1.5 text-xs font-semibold border opacity-40',
+                                isDark ? 'border-[#1B4F8A] text-sky-300' : 'border-sky-200 text-slate-500'
+                            ]"
+                        >
+                            Next →
+                        </span>
                     </div>
                 </div>
-
             </div>
         </div>
     </AuthenticatedLayout>

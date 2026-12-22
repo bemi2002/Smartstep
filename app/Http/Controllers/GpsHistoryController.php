@@ -10,9 +10,6 @@ use Inertia\Inertia;
 
 class GpsHistoryController extends Controller
 {
-    /**
-     * Display GPS journey history.
-     */
     public function index()
     {
         $sessions = GaitSession::with([
@@ -30,9 +27,6 @@ class GpsHistoryController extends Controller
         ]);
     }
 
-    /**
-     * Start a GPS tracking journey.
-     */
     public function start(Request $request)
     {
         $validated = $request->validate([
@@ -85,12 +79,10 @@ class GpsHistoryController extends Controller
         return response()->json([
             'message' => 'GPS journey started successfully.',
             'session_id' => $session->id,
+            'started_at' => $session->started_at->toIso8601String(),
         ]);
     }
 
-    /**
-     * Save a GPS coordinate.
-     */
     public function storeLocation(Request $request, GaitSession $gaitSession)
     {
         if (
@@ -123,9 +115,6 @@ class GpsHistoryController extends Controller
         ]);
     }
 
-    /**
-     * Stop a GPS tracking journey.
-     */
     public function stop(GaitSession $gaitSession)
     {
         if ($gaitSession->type !== 'gps_tracking') {
@@ -141,12 +130,10 @@ class GpsHistoryController extends Controller
         return response()->json([
             'message' => 'GPS journey completed successfully.',
             'session_id' => $gaitSession->id,
+            'ended_at' => $gaitSession->ended_at->toIso8601String(),
         ]);
     }
 
-    /**
-     * Display one journey and its GPS coordinates.
-     */
     public function show(GaitSession $gaitSession)
     {
         abort_unless($gaitSession->type === 'gps_tracking', 404);

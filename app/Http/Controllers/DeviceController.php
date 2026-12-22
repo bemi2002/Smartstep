@@ -3,184 +3,156 @@
 namespace App\Http\Controllers;
 
 use App\Models\Device;
-use Illuminate\Database\QueryException;
-use Illuminate\Http\RedirectResponse;
+use App\Models\GaitEvent;
+use App\Models\GaitSession;
+use App\Models\Patient;
+use App\Models\Telemetry;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Redirect;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
-use Illuminate\Validation\Rule;
 use Inertia\Inertia;
-use Inertia\Response;
 
 class DeviceController extends Controller
 {
-    public function index(Request $request): Response
+    public function index(Request $request)
     {
-        $this->authorizeDevice($request, 'view devices');
+        $search = $request->input('search');
 
-        $query = Device::query()
-            ->select(['id', 'serial', 'side', 'firmware_version', 'battery_pct', 'last_seen_at', 'created_at', 'updated_at'])
-            ->orderByDesc('created_at');
-
-        if ($search = $request->string('search')->trim()->toString()) {
-            $query->where('serial', 'like', "%{$search}%");
-        }
+        $devices = Device::with('patient')
+            ->when($search, function ($query) use ($search) {
+                $query->where('serial', 'like', "%{$search}%");
+            })
+            ->orderBy('serial')
+            ->paginate(20)
+            ->withQueryString();
 
         return Inertia::render('Devices/Index', [
-            'devices' => $query->paginate(10)->withQueryString(),
-            'filters' => [
-                'search' => $request->string('search')->toString(),
-            ],
+            'devices' => $devices,
+            'filters' => ['search' => $search],
+            'patients' => Patient::orderBy('name')->get(['id', 'name', 'code']),
         ]);
     }
 
-    public function create(Request $request): Response
+    public function create()
     {
-        $this->authorizeDevice($request, 'create devices');
-
-        return Inertia::render('Devices/Create');
+        return Inertia::render('Devices/Create', [
+            'patients' => Patient::orderBy('name')->get(['id', 'name', 'code']),
+        ]);
     }
 
-    public function store(Request $request): RedirectResponse
+    public function store(Request $request)
     {
-        $this->authorizeDevice($request, 'create devices');
+        $validated = $request->validate([
+            'serial' => ['required', 'string', 'max:255', 'unique:devices,serial'],
+            'side' => ['required', 'in:L,R'],
+            'firmware_version' => ['nullable', 'string', 'max:255'],
+            'battery_pct' => ['nullable', 'integer', 'min:0', 'max:100'],
+            'last_seen_at' => ['nullable', 'date'],
+            'patient_id' => ['nullable', 'exists:patients,id'],
+        ]);
 
-        $validated = $this->validateDevice($request);
-        $plainToken = $this->generatePlainToken();
+        $plainToken = Str::random(60);
 
         $device = Device::create([
             ...$validated,
-            'token_hash' => Device::hashToken($plainToken),
+            'token_hash' => Hash::make($plainToken),
         ]);
 
-        return Redirect::route('devices.show', $device)->with([
-            'success' => 'Device registered successfully. Copy the device token now; it will not be shown again.',
-            'device_token' => $plainToken,
-        ]);
+        return redirect()
+            ->route('devices.show', $device->id)
+            ->with('success', 'Device registered successfully.')
+            ->with('deviceToken', $plainToken);
     }
 
-    public function show(Request $request, Device $device): Response
+    public function show(Device $device)
     {
-        $this->authorizeDevice($request, 'view devices');
+        $device->load('patient');
+
+        $sessionIds = [];
+
+        if ($device->patient_id) {
+            $sessionIds = GaitSession::where('patient_id', $device->patient_id)
+                ->pluck('id')
+                ->all();
+        }
+
+        $recentTelemetry = Telemetry::where('device_id', $device->id)
+            ->when(count($sessionIds) > 0, fn ($q) => $q->whereIn('session_id', $sessionIds))
+            ->latest('recorded_at')
+            ->limit(5)
+            ->get();
+
+        $recentEvents = GaitEvent::where('device_id', $device->id)
+            ->when(count($sessionIds) > 0, fn ($q) => $q->whereIn('session_id', $sessionIds))
+            ->latest('started_at')
+            ->limit(5)
+            ->get();
 
         return Inertia::render('Devices/Show', [
-            'device' => $device->only([
-                'id', 'serial', 'side', 'firmware_version', 'battery_pct', 'last_seen_at', 'created_at', 'updated_at',
-            ]),
-            'deviceToken' => $request->session()->get('device_token'),
+            'device' => $device,
+            'deviceToken' => session('deviceToken'),
+            'recentTelemetry' => $recentTelemetry,
+            'recentEvents' => $recentEvents,
         ]);
     }
 
-    public function edit(Request $request, Device $device): Response
+    public function edit(Device $device)
     {
-        $this->authorizeDevice($request, 'edit devices');
-
         return Inertia::render('Devices/Edit', [
-            'device' => $device->only([
-                'id', 'serial', 'side', 'firmware_version', 'battery_pct', 'last_seen_at', 'created_at', 'updated_at',
-            ]),
+            'device' => $device,
+            'patients' => Patient::orderBy('name')->get(['id', 'name', 'code']),
         ]);
     }
 
-    public function update(Request $request, Device $device): RedirectResponse
+    public function update(Request $request, Device $device)
     {
-        $this->authorizeDevice($request, 'edit devices');
-
-        $validated = $this->validateDevice($request, $device);
+        $validated = $request->validate([
+            'serial' => ['required', 'string', 'max:255', 'unique:devices,serial,' . $device->id],
+            'side' => ['required', 'in:L,R'],
+            'firmware_version' => ['nullable', 'string', 'max:255'],
+            'battery_pct' => ['nullable', 'integer', 'min:0', 'max:100'],
+            'last_seen_at' => ['nullable', 'date'],
+            'patient_id' => ['nullable', 'exists:patients,id'],
+        ]);
 
         $device->update($validated);
 
-        return Redirect::route('devices.show', $device)->with('success', 'Device updated successfully.');
+        return redirect()
+            ->route('devices.index')
+            ->with('success', 'Device updated successfully.');
     }
 
-    public function destroy(Request $request, Device $device): RedirectResponse
+    public function destroy(Device $device)
     {
-        $this->authorizeDevice($request, 'delete devices');
+        $device->delete();
 
-        if ($this->hasDependentGaitSessions($device)) {
-            return Redirect::back()->with('error', 'This device cannot be deleted because gait session records are linked to it.');
-        }
-
-        try {
-            $device->delete();
-        } catch (QueryException) {
-            return Redirect::back()->with('error', 'This device cannot be deleted because related records exist.');
-        }
-
-        return Redirect::route('devices.index')->with('success', 'Device deleted successfully.');
+        return redirect()
+            ->route('devices.index')
+            ->with('success', 'Device deleted successfully.');
     }
 
-    public function regenerateToken(Request $request, Device $device): RedirectResponse
+    public function regenerateToken(Device $device)
     {
-        $this->authorizeDevice($request, 'edit devices');
+        $plainToken = Str::random(60);
 
-        $plainToken = $this->generatePlainToken();
-        $device->forceFill([
-            'token_hash' => Device::hashToken($plainToken),
-        ])->save();
-
-        return Redirect::route('devices.show', $device)->with([
-            'success' => 'Device token regenerated. Copy the new token now; it will not be shown again.',
-            'device_token' => $plainToken,
+        $device->update([
+            'token_hash' => Hash::make($plainToken),
         ]);
+
+        return redirect()
+            ->route('devices.show', $device->id)
+            ->with('success', 'Device token regenerated successfully.')
+            ->with('deviceToken', $plainToken);
     }
 
-    public function revokeToken(Request $request, Device $device): RedirectResponse
+    public function revokeToken(Device $device)
     {
-        $this->authorizeDevice($request, 'edit devices');
-
-        $device->revokeToken();
-
-        return Redirect::route('devices.show', $device)->with('success', 'Device token revoked. The device can no longer authenticate until a new token is generated.');
-    }
-
-    private function validateDevice(Request $request, ?Device $device = null): array
-    {
-        return $request->validate([
-            'serial' => [
-                'required',
-                'string',
-                'max:255',
-                Rule::unique('devices', 'serial')->ignore($device?->id),
-            ],
-            'side' => ['required', 'string', Rule::in(['L', 'R'])],
-            'firmware_version' => ['nullable', 'string', 'max:100'],
-            'battery_pct' => ['nullable', 'integer', 'min:0', 'max:100'],
-            'last_seen_at' => ['nullable', 'date'],
+        $device->update([
+            'token_hash' => null,
         ]);
-    }
 
-    private function authorizeDevice(Request $request, string $permission): void
-    {
-        $user = $request->user();
-        abort_unless($user && $user->hasRole('admin'), 403);
-        abort_unless($user->can($permission), 403);
-    }
-
-    private function generatePlainToken(): string
-    {
-        return Str::random(64);
-    }
-
-    private function hasDependentGaitSessions(Device $device): bool
-    {
-        foreach (['gaitSessions', 'gait_sessions'] as $relation) {
-            if (! method_exists($device, $relation)) {
-                continue;
-            }
-
-            try {
-                $relationObj = $device->{$relation}();
-            } catch (\Throwable) {
-                // Related model/table may not exist yet; no dependent records to block on.
-                continue;
-            }
-
-            if (method_exists($relationObj, 'exists') && $relationObj->exists()) {
-                return true;
-            }
-        }
-
-        return false;
+        return redirect()
+            ->route('devices.show', $device->id)
+            ->with('success', 'Device token revoked successfully.');
     }
 }
